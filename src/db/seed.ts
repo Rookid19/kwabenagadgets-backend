@@ -48,8 +48,8 @@ const staff = [
   },
   {
     code: "STF-004",
-    name: "Kweku Owusu",
-    username: "kweku",
+    name: "Bernice Mensah",
+    username: "bernice",
     pin: "4004",
     password: "sales-floor",
     role: "sales",

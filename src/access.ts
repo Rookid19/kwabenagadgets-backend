@@ -96,6 +96,7 @@ export const accessByRole: Record<Role, readonly ModuleSlug[]> = {
     "home",
     "dashboard",
     "retail-sales",
+    "phone-orders",
     "customers",
     "transactions",
     "products",
@@ -164,3 +165,11 @@ export const canCountTill = among(
 export const canApproveSpend = among("super_admin", "owner", "manager");
 /** Move money between MoMo, bank and card, and record pay-outs. */
 export const canSpend = among("super_admin", "owner", "manager", "payments");
+/** Confirm a MoMo screenshot on a WhatsApp invoice and mark the order paid. */
+export const canConfirmMomoPayment = among(
+  "super_admin",
+  "owner",
+  "manager",
+  "payments",
+  "cashier",
+);

@@ -46,16 +46,17 @@ describe("manual adjustments", () => {
     expect(await auditActions()).toEqual([]);
   });
 
-  it("needs a reason, a note, a whole non-zero number, and a real product", async () => {
+  it("needs a reason, a whole non-zero number, and a real product; the note is optional", async () => {
     await makeProduct({ id: "PRD-001", name: "AirPods", stock: 5 });
     const keeper = await signedIn("stock_keeper");
     const base = { productId: "PRD-001", change: -1, reason: "Lost", note: "Missing" };
-    expect((await adjust(keeper.bearer, { ...base, note: "  " })).status).toBe(400);
+    expect((await adjust(keeper.bearer, { ...base, note: "" })).status).toBe(201);
+    expect(await stockOf("PRD-001")).toBe(4);
     expect((await adjust(keeper.bearer, { ...base, reason: "Boredom" })).status).toBe(400);
     expect((await adjust(keeper.bearer, { ...base, change: 0 })).status).toBe(400);
     expect((await adjust(keeper.bearer, { ...base, change: 1.5 })).status).toBe(400);
     expect((await adjust(keeper.bearer, { ...base, productId: "PRD-404" })).status).toBe(404);
-    expect(await stockOf("PRD-001")).toBe(5);
+    expect(await stockOf("PRD-001")).toBe(4);
   });
 
   it("is closed to roles that do not manage stock, and to roles that cannot even open it", async () => {

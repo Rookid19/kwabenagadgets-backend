@@ -21,7 +21,14 @@ export const stockKinds = [
 ] as const;
 export type StockKind = (typeof stockKinds)[number];
 
-export const adjustmentReasons = ["Damaged", "Lost", "Found", "Count correction", "Other"] as const;
+export const adjustmentReasons = [
+  "Restock",
+  "Damaged",
+  "Lost",
+  "Found",
+  "Count correction",
+  "Other",
+] as const;
 
 /** A product is low when the shelf is at or under this many units. Same as the admin. */
 export const LOW_STOCK_AT = 8;
@@ -83,10 +90,10 @@ export const adjustInput = z.object({
   change: wholeNumber("The change")
     .refine((value) => value !== 0, "Enter how many units to add or take off."),
   reason: z.enum(adjustmentReasons, { error: "Choose a reason." }),
-  note: text("Say what happened to these units.", 250),
+  note: optionalText(250).default(""),
 });
 
-/** Manual stock changes need a reason and a note, and cannot take the shelf below zero. */
+/** Manual stock changes need a reason, and cannot take the shelf below zero. The note is optional. */
 export async function adjustStock(actor: Actor, input: z.output<typeof adjustInput>) {
   return withTransaction(async (conn) => {
     const product = await queryOne<ProductLock>(
@@ -99,16 +106,19 @@ export async function adjustStock(actor: Actor, input: z.output<typeof adjustInp
       throw badRequest(
         `${product.name} is tracked by serial number. New units come in on a purchase order, with their serial numbers.`,
       );
+    const detailNote = input.note.trim()
+      ? `${input.reason}: ${input.note.trim()}`
+      : input.reason;
     const { balance, movementId } = await moveStock(conn, product.id, input.change, {
       kind: "Adjustment",
       reference: "Manual",
       by: actor.name,
-      note: `${input.reason}: ${input.note}`,
+      note: detailNote,
     });
     await logAudit(conn, actor, {
       area: "Stock",
       action: "Stock adjusted",
-      detail: `${product.name} ${input.change > 0 ? "+" : ""}${input.change} · ${input.reason}: ${input.note}`,
+      detail: `${product.name} ${input.change > 0 ? "+" : ""}${input.change} · ${detailNote}`,
       level: "Sensitive",
     });
     return { movement: await movementById(conn, movementId), balance };

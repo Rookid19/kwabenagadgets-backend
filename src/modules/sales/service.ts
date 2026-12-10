@@ -1,5 +1,10 @@
 import { z } from "zod";
-import { canAccess, canApproveCredit, type Role } from "../../access.js";
+import {
+  canAccess,
+  canApproveCredit,
+  canConfirmMomoPayment,
+  type Role,
+} from "../../access.js";
 import {
   pool,
   query,
@@ -30,6 +35,9 @@ import { moveStock } from "../stock/service.js";
 import { postWalletMovement } from "../accounts/service.js";
 import { lockComboForSale } from "../combos/service.js";
 import { recordTillMovement, requireOpenTill } from "../tills/service.js";
+
+const canPackRole = (role: Role) =>
+  role === "super_admin" || role === "owner" || role === "manager" || role === "packer";
 
 const packLabel = (units: number) => (units === 1 ? "Each" : `Pack of ${units}`);
 
@@ -128,9 +136,31 @@ export type SaleView = {
   customerId: string | null;
   customer: string;
   initials: string;
-  channel: "Retail" | "Wholesale";
-  status: "Delivered" | "Processing" | "Returned";
-  payment: "Paid" | "Credit";
+  channel: "Retail" | "Wholesale" | "WhatsApp";
+  status:
+    | "Pending"
+    | "Awaiting payment"
+    | "Accepted"
+    | "Payment checked"
+    | "Ready for packing"
+    | "Packing"
+    | "Packed"
+    | "Ready for rider"
+    | "Out for delivery"
+    | "Delivery failed"
+    | "Processing"
+    | "Delivered"
+    | "Returned"
+    | "Cancelled";
+  packJob: {
+    stage: "Packing" | "Packed" | "Verified";
+    packer: string;
+    checker: string | null;
+    bags: number;
+    scanned: Record<string, number>;
+    missing: Record<string, string>;
+  } | null;
+  payment: "Pending" | "Paid" | "Credit";
   charged: number;
   finalAmount: number | null;
   note: string;
@@ -155,15 +185,24 @@ export type SaleView = {
     orders: number;
     spent: number;
   } | null;
+  proof: {
+    fileName: string;
+    note: string;
+    verdict: "Submitted" | "Verified" | "Rejected";
+    submittedBy: string;
+    reviewedBy: string | null;
+  } | null;
 };
+
+type PackJobView = NonNullable<SaleView["packJob"]>;
 
 type SaleRow = {
   id: string;
   customer_id: string | null;
   customer_name: string;
-  channel: "Retail" | "Wholesale";
-  status: "Delivered" | "Processing" | "Returned";
-  payment: "Paid" | "Credit";
+  channel: "Retail" | "Wholesale" | "WhatsApp";
+  status: SaleView["status"];
+  payment: "Pending" | "Paid" | "Credit";
   charged: number;
   final_amount: number | null;
   note: string;
@@ -179,6 +218,8 @@ function saleView(
   payments: SaleView["payments"],
   stock: SaleView["stock"],
   buyer: SaleView["buyer"],
+  proof: SaleView["proof"] = null,
+  packJob: SaleView["packJob"] = null,
 ): SaleView {
   return {
     id: row.id,
@@ -198,6 +239,79 @@ function saleView(
     payments,
     stock,
     buyer,
+    proof,
+    packJob,
+  };
+}
+
+type ProofRow = {
+  file_name: string;
+  note: string;
+  verdict: "Submitted" | "Verified" | "Rejected";
+  submitted_by: string;
+  reviewed_by: string | null;
+};
+
+async function proofOf(db: Db, saleId: string): Promise<SaleView["proof"]> {
+  const row = await queryOne<ProofRow>(
+    db,
+    "SELECT file_name, note, verdict, submitted_by, reviewed_by FROM sale_payment_proofs WHERE sale_id = ?",
+    [saleId],
+  );
+  if (!row) return null;
+  return {
+    fileName: row.file_name,
+    note: row.note,
+    verdict: row.verdict,
+    submittedBy: row.submitted_by,
+    reviewedBy: row.reviewed_by,
+  };
+}
+
+type PackJobRow = {
+  stage: PackJobView["stage"];
+  packer: string;
+  checker: string | null;
+  bags: number;
+  scanned_json: unknown;
+  missing_json: unknown;
+};
+
+function asRecord(value: unknown): Record<string, number> {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return {};
+  const out: Record<string, number> = {};
+  for (const [key, entry] of Object.entries(value as Record<string, unknown>)) {
+    const n = Number(entry);
+    if (Number.isFinite(n)) out[key] = n;
+  }
+  return out;
+}
+
+function asStringRecord(value: unknown): Record<string, string> {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return {};
+  const out: Record<string, string> = {};
+  for (const [key, entry] of Object.entries(value as Record<string, unknown>)) {
+    if (typeof entry === "string") out[key] = entry;
+  }
+  return out;
+}
+
+async function packJobOf(db: Db, saleId: string): Promise<SaleView["packJob"]> {
+  const row = await queryOne<PackJobRow>(
+    db,
+    "SELECT stage, packer, checker, bags, scanned_json, missing_json FROM sale_pack_jobs WHERE sale_id = ?",
+    [saleId],
+  );
+  if (!row) return null;
+  return {
+    stage: row.stage,
+    packer: row.packer,
+    checker: row.checker,
+    bags: row.bags,
+    scanned: asRecord(typeof row.scanned_json === "string" ? JSON.parse(row.scanned_json) : row.scanned_json),
+    missing: asStringRecord(
+      typeof row.missing_json === "string" ? JSON.parse(row.missing_json) : row.missing_json,
+    ),
   };
 }
 
@@ -276,6 +390,8 @@ async function readSale(db: Db, id: string): Promise<SaleView> {
           spent: buyer.total_spent,
         }
       : null,
+    await proofOf(db, id),
+    await packJobOf(db, id),
   );
 }
 
@@ -312,6 +428,29 @@ export async function listSales(filter: z.output<typeof saleQuery>) {
       labels.has(line.sale_id) ? `${labels.get(line.sale_id)}, ${text}` : text,
     );
   }
+  const packRows = ids.length
+    ? await query<PackJobRow & { sale_id: string }>(
+        pool,
+        `SELECT sale_id, stage, packer, checker, bags, scanned_json, missing_json
+           FROM sale_pack_jobs WHERE sale_id IN (?)`,
+        [ids],
+      )
+    : [];
+  const packJobs = new Map<string, PackJobView>();
+  for (const row of packRows) {
+    packJobs.set(row.sale_id, {
+      stage: row.stage,
+      packer: row.packer,
+      checker: row.checker,
+      bags: row.bags,
+      scanned: asRecord(
+        typeof row.scanned_json === "string" ? JSON.parse(row.scanned_json) : row.scanned_json,
+      ),
+      missing: asStringRecord(
+        typeof row.missing_json === "string" ? JSON.parse(row.missing_json) : row.missing_json,
+      ),
+    });
+  }
   return {
     total: Number(total?.n ?? 0),
     items: rows.map((row) => ({
@@ -326,6 +465,7 @@ export async function listSales(filter: z.output<typeof saleQuery>) {
       charged: row.charged,
       issuedBy: row.issued_by,
       createdAt: row.created_at.toISOString(),
+      packJob: packJobs.get(row.id) ?? null,
     })),
   };
 }
@@ -342,6 +482,8 @@ export async function returnSale(actor: Actor & { role: Role }, id: string) {
       [id],
     );
     if (!row) throw notFound("No sale with that id.");
+    if (row.status === "Pending" || row.channel === "WhatsApp")
+      throw badRequest("A pending WhatsApp invoice cannot be returned from the counter.");
     const screen =
       row.channel === "Retail" ? "retail-sales" : "wholesale-sales";
     if (!canAccess(actor.role, screen))
@@ -628,6 +770,494 @@ export async function createSale(
   });
 }
 
+/** Lines on a phone invoice: products (or combos) the sales person agreed with the customer. */
+const phoneInvoiceLine = z
+  .object({
+    productId: text("Choose a product.", 20).optional(),
+    comboId: text("Choose a combo.", 20).optional(),
+    quantity: wholeNumber("Quantity")
+      .min(1, "Enter a whole quantity of 1 or more.")
+      .max(10000),
+    unitsEach: wholeNumber("Pack size").min(1).max(100).default(1),
+    price: amount("Price"),
+    free: z.boolean().default(false),
+  })
+  .refine(
+    (line) => Boolean(line.productId) !== Boolean(line.comboId),
+    "Each line must be either a product or a combo.",
+  );
+
+/** Digits only; Ghana mobiles are matched on the last 9 digits. */
+function phoneDigits(value: string) {
+  return value.replace(/\D/g, "");
+}
+
+function phoneKey(value: string) {
+  const digits = phoneDigits(value);
+  if (digits.length < 9) throw badRequest("Enter a valid phone number.");
+  return digits.slice(-9);
+}
+
+/**
+ * After the sales person agrees terms on WhatsApp or the phone, they raise an invoice.
+ * Stock stays on the shelf until the order is accepted. No payment is recorded yet.
+ * The customer is identified by phone number; a new retail buyer is opened if needed.
+ */
+export const phoneInvoiceInput = z.object({
+  phone: text("Phone number", 40),
+  lines: z
+    .array(phoneInvoiceLine)
+    .min(1, "Add at least one item.")
+    .max(50, "An invoice can have at most 50 lines."),
+  deliveryFee: amount("Delivery fee")
+    .refine((value) => value >= 0, "Delivery fee cannot be negative.")
+    .default(0),
+  finalAmount: amount("Final amount").nullable().optional(),
+  note: optionalText(300).default(""),
+});
+
+export async function createPhoneInvoice(
+  actor: Actor & { role: Role },
+  input: z.output<typeof phoneInvoiceInput>,
+) {
+  if (!canAccess(actor.role, "phone-orders"))
+    throw forbidden("Your role cannot raise WhatsApp or phone invoices.");
+
+  return withTransaction(async (conn) => {
+    const phone = input.phone.trim();
+    const key = phoneKey(phone);
+    let customer = await queryOne<CustomerLock & { phone: string }>(
+      conn,
+      `SELECT id, name, type, credit_limit, balance, active, phone
+         FROM customers
+        WHERE active = 1
+          AND RIGHT(REPLACE(REPLACE(REPLACE(phone, ' ', ''), '-', ''), '+', ''), 9) = ?
+        ORDER BY id
+        LIMIT 1
+        FOR UPDATE`,
+      [key],
+    );
+    if (!customer) {
+      const id = await nextCode(conn, "CUS-", 4);
+      await run(
+        conn,
+        "INSERT INTO customers (id, name, initials, email, phone, type, credit_limit) VALUES (?, ?, ?, '', ?, 'Retail', 0)",
+        [id, phone, initialsOf(phone), phone],
+      );
+      await logAudit(conn, actor, {
+        area: "Customers",
+        action: "Customer added",
+        detail: `${phone} · Retail · from WhatsApp invoice`,
+      });
+      customer = {
+        id,
+        name: phone,
+        type: "Retail",
+        credit_limit: 0,
+        balance: 0,
+        active: 1,
+        phone,
+      };
+    }
+
+    const asRetail: SaleInput = {
+      channel: "Retail",
+      customerId: customer.id,
+      lines: input.lines,
+      finalAmount: input.finalAmount ?? null,
+      payments: [],
+      note: input.note,
+      approved: false,
+    };
+    const prepared = await prepareLines(conn, asRetail);
+    const itemsTotal = round2(
+      prepared.reduce((sum, line) => sum + lineCharged(line), 0),
+    );
+    const deliveryFee = round2(input.deliveryFee);
+    const beforeFinal = round2(itemsTotal + deliveryFee);
+    const finalAmount = input.finalAmount ?? null;
+    if (finalAmount !== null && finalAmount > beforeFinal + 0.001)
+      throw badRequest("The final amount cannot be more than the invoice total.");
+    const charged = round2(finalAmount ?? beforeFinal);
+    const expected = round2(
+      prepared.reduce((sum, line) => sum + lineExpected(line), 0) + deliveryFee,
+    );
+    const givenAway = round2(expected - charged);
+    if (givenAway > 0.001 && !input.note.trim())
+      throw badRequest("Record why this discount or free item was given.");
+
+    const id = await nextCode(conn, "CD-", 4);
+    await run(
+      conn,
+      `INSERT INTO sales (id, customer_id, customer_name, channel, status, payment, charged, final_amount, note, issued_by)
+       VALUES (?, ?, ?, 'WhatsApp', 'Pending', 'Pending', ?, ?, ?, ?)`,
+      [
+        id,
+        customer.id,
+        customer.name,
+        charged,
+        finalAmount !== null && Math.abs(finalAmount - beforeFinal) > 0.001
+          ? finalAmount
+          : null,
+        input.note.trim(),
+        actor.name,
+      ],
+    );
+    let lineNo = 1;
+    for (const line of prepared) {
+      const label =
+        line.unitsEach === 1
+          ? line.name
+          : `${line.name} · ${packLabel(line.unitsEach)}`;
+      await run(
+        conn,
+        `INSERT INTO sale_lines (sale_id, line_no, product_id, combo_id, name, quantity, units_each, list_price, price, unit_cost, free)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        [
+          id,
+          lineNo++,
+          line.productId,
+          line.comboId,
+          label,
+          line.quantity,
+          line.unitsEach,
+          line.listPrice,
+          line.free ? 0 : line.price,
+          line.unitCost,
+          line.free ? 1 : 0,
+        ],
+      );
+    }
+    if (deliveryFee > 0)
+      await run(
+        conn,
+        `INSERT INTO sale_lines (sale_id, line_no, product_id, combo_id, name, quantity, units_each, list_price, price, unit_cost, free)
+         VALUES (?, ?, NULL, NULL, 'Delivery', 1, 1, ?, ?, 0, 0)`,
+        [id, lineNo++, deliveryFee, deliveryFee],
+      );
+    await logAudit(conn, actor, {
+      area: "Sales",
+      action: "Phone invoice created",
+      detail: `${id} · ${money(charged)} · WhatsApp · awaiting payment`,
+    });
+    if (givenAway > 0.001)
+      await logAudit(conn, actor, {
+        area: "Sales",
+        action: "Discount or free item given",
+        detail: `${id} · ${money(givenAway)} off list price`,
+        level: "Sensitive",
+      });
+    return readSale(conn, id);
+  });
+}
+
+export const paymentProofInput = z.object({
+  fileName: text("Screenshot", 200),
+  note: optionalText(300).default(""),
+});
+
+/**
+ * Sales attaches the MoMo message screenshot the customer sent.
+ * The invoice waits for the cashier to confirm and mark it paid.
+ */
+export async function attachPaymentProof(
+  actor: Actor & { role: Role },
+  id: string,
+  input: z.output<typeof paymentProofInput>,
+) {
+  if (!canAccess(actor.role, "phone-orders"))
+    throw forbidden("Your role cannot attach MoMo screenshots to phone invoices.");
+  return withTransaction(async (conn) => {
+    const row = await queryOne<SaleRow>(conn, "SELECT * FROM sales WHERE id = ? FOR UPDATE", [id]);
+    if (!row) throw notFound("No invoice with that id.");
+    if (row.channel !== "WhatsApp")
+      throw badRequest("MoMo screenshots go with WhatsApp invoices.");
+    if (row.payment === "Paid") throw badRequest("This invoice is already paid.");
+    if (row.status === "Cancelled" || row.status === "Returned")
+      throw badRequest("This invoice is closed.");
+    const existing = await queryOne<{ verdict: string }>(
+      conn,
+      "SELECT verdict FROM sale_payment_proofs WHERE sale_id = ? FOR UPDATE",
+      [id],
+    );
+    if (existing?.verdict === "Verified")
+      throw badRequest("This MoMo payment is already verified.");
+    const fileName = input.fileName.trim();
+    if (!fileName) throw badRequest("Attach the MoMo screenshot.");
+    if (existing)
+      await run(
+        conn,
+        `UPDATE sale_payment_proofs
+            SET file_name = ?, note = ?, verdict = 'Submitted', submitted_by = ?, reviewed_by = NULL, reviewed_at = NULL
+          WHERE sale_id = ?`,
+        [fileName, input.note.trim(), actor.name, id],
+      );
+    else
+      await run(
+        conn,
+        `INSERT INTO sale_payment_proofs (sale_id, file_name, note, verdict, submitted_by)
+         VALUES (?, ?, ?, 'Submitted', ?)`,
+        [id, fileName, input.note.trim(), actor.name],
+      );
+    if (row.status === "Pending" || row.status === "Accepted")
+      await run(conn, "UPDATE sales SET status = 'Awaiting payment' WHERE id = ?", [id]);
+    await logAudit(conn, actor, {
+      area: "Sales",
+      action: "MoMo screenshot attached",
+      detail: `${id} · ${fileName} · waiting for cashier`,
+    });
+    return readSale(conn, id);
+  });
+}
+
+export const confirmPaymentInput = z.object({
+  account: z.enum(["momo", "bank", "cash"], {
+    error: "Choose where the MoMo money landed.",
+  }).default("momo"),
+});
+
+/**
+ * Cashier checks the MoMo screenshot sales attached. If it matches, the invoice is marked paid
+ * and the amount is posted to the MoMo (or chosen) account.
+ */
+export async function confirmMomoPayment(
+  actor: Actor & { role: Role },
+  id: string,
+  input: z.output<typeof confirmPaymentInput>,
+) {
+  if (!canConfirmMomoPayment(actor.role))
+    throw forbidden("A cashier, payments officer, manager, or owner marks MoMo as paid.");
+  return withTransaction(async (conn) => {
+    const row = await queryOne<SaleRow>(conn, "SELECT * FROM sales WHERE id = ? FOR UPDATE", [id]);
+    if (!row) throw notFound("No invoice with that id.");
+    if (row.channel !== "WhatsApp")
+      throw badRequest("Only WhatsApp invoices use MoMo screenshot confirmation.");
+    if (row.payment === "Paid") throw conflict("This invoice is already paid.");
+    const ready =
+      row.status === "Pending" ||
+      row.status === "Awaiting payment" ||
+      row.status === "Accepted";
+    if (!ready) throw badRequest("This invoice is not waiting for a MoMo check.");
+    const proof = await queryOne<ProofRow & { id: number }>(
+      conn,
+      "SELECT id, file_name, note, verdict, submitted_by, reviewed_by FROM sale_payment_proofs WHERE sale_id = ? FOR UPDATE",
+      [id],
+    );
+    if (!proof || proof.verdict === "Rejected")
+      throw badRequest("Sales must attach the MoMo screenshot before the cashier marks it paid.");
+    await run(
+      conn,
+      `UPDATE sale_payment_proofs
+          SET verdict = 'Verified', reviewed_by = ?, reviewed_at = CURRENT_TIMESTAMP(3)
+        WHERE sale_id = ?`,
+      [actor.name, id],
+    );
+    await run(
+      conn,
+      "UPDATE sales SET status = 'Ready for packing', payment = 'Paid' WHERE id = ?",
+      [id],
+    );
+    await run(conn, "INSERT INTO sale_payments (sale_id, method, amount) VALUES (?, 'MoMo', ?)", [
+      id,
+      round2(row.charged),
+    ]);
+    if (input.account === "momo" || input.account === "bank")
+      await postWalletMovement(conn, {
+        account: input.account,
+        amount: round2(row.charged),
+        kind: "Sale",
+        reference: id,
+        note: `WhatsApp MoMo · ${proof.file_name}`,
+        by: actor.name,
+      });
+    if (row.customer_id)
+      await run(
+        conn,
+        `UPDATE customers
+            SET orders_count = orders_count + 1,
+                total_spent = total_spent + ?
+          WHERE id = ?`,
+        [round2(row.charged), row.customer_id],
+      );
+    await logAudit(conn, actor, {
+      area: "Finance",
+      action: "MoMo marked paid",
+      detail: `${id} · ${money(row.charged)} · ${proof.file_name} · sent to packing`,
+      level: "Sensitive",
+    });
+    return readSale(conn, id);
+  });
+}
+
+async function unitsNeeded(conn: Db, saleId: string) {
+  const lines = await query<{
+    product_id: string | null;
+    combo_id: string | null;
+    quantity: number;
+    units_each: number;
+    name: string;
+  }>(
+    conn,
+    "SELECT product_id, combo_id, quantity, units_each, name FROM sale_lines WHERE sale_id = ? ORDER BY line_no",
+    [saleId],
+  );
+  const needed = new Map<string, number>();
+  for (const line of lines) {
+    if (line.name === "Delivery") continue;
+    if (line.product_id) {
+      needed.set(
+        line.product_id,
+        (needed.get(line.product_id) ?? 0) + line.quantity * line.units_each,
+      );
+      continue;
+    }
+    if (!line.combo_id) continue;
+    const parts = await query<{ product_id: string; quantity: number }>(
+      conn,
+      "SELECT product_id, quantity FROM combo_lines WHERE combo_id = ?",
+      [line.combo_id],
+    );
+    for (const part of parts)
+      needed.set(
+        part.product_id,
+        (needed.get(part.product_id) ?? 0) + part.quantity * line.quantity,
+      );
+  }
+  return needed;
+}
+
+/**
+ * Packer starts a paid invoice from the packing bay list.
+ * Stock is taken for packing the first time the job is opened.
+ */
+export async function startPackJob(actor: Actor & { role: Role }, id: string) {
+  if (!canPackRole(actor.role))
+    throw forbidden("Packing is done by the packing team, a manager, or the owner.");
+  return withTransaction(async (conn) => {
+    const row = await queryOne<SaleRow>(conn, "SELECT * FROM sales WHERE id = ? FOR UPDATE", [id]);
+    if (!row) throw notFound("No invoice with that id.");
+    if (row.channel !== "WhatsApp")
+      throw badRequest("Only WhatsApp invoices are packed from this list.");
+    if (row.payment !== "Paid") throw badRequest("Only paid invoices go to packing.");
+    const packable =
+      row.status === "Payment checked" ||
+      row.status === "Ready for packing" ||
+      row.status === "Packing";
+    if (!packable) throw badRequest("This invoice is not on the packing list yet.");
+
+    const existing = await queryOne<PackJobRow>(
+      conn,
+      "SELECT stage, packer, checker, bags, scanned_json, missing_json FROM sale_pack_jobs WHERE sale_id = ? FOR UPDATE",
+      [id],
+    );
+    if (existing?.stage === "Verified")
+      throw badRequest("This order has already been checked.");
+    if (existing?.stage === "Packed") return readSale(conn, id);
+    if (existing?.stage === "Packing" && existing.packer !== actor.name)
+      throw conflict(`${existing.packer} is already packing this order.`);
+
+    if (!existing) {
+      const needed = await unitsNeeded(conn, id);
+      for (const productId of [...needed.keys()].sort()) {
+        const units = needed.get(productId)!;
+        await moveStock(conn, productId, -units, {
+          kind: "Taken for packing",
+          reference: id,
+          by: actor.name,
+          note: "Reserved for packing bay",
+        });
+      }
+      await run(
+        conn,
+        `INSERT INTO sale_pack_jobs (sale_id, stage, packer, bags, scanned_json, missing_json)
+         VALUES (?, 'Packing', ?, 0, CAST('{}' AS JSON), CAST('{}' AS JSON))`,
+        [id, actor.name],
+      );
+    }
+    await run(conn, "UPDATE sales SET status = 'Packing' WHERE id = ?", [id]);
+    await logAudit(conn, actor, {
+      area: "Fulfilment",
+      action: "Packing started",
+      detail: `${id} · ${actor.name}`,
+    });
+    return readSale(conn, id);
+  });
+}
+
+export const completePackInput = z.object({
+  bags: wholeNumber("Bags").min(1, "Enter how many bags were packed.").max(100),
+  scanned: z.record(z.string(), z.number().int().min(0)).default({}),
+  missing: z.record(z.string(), z.string().max(200)).default({}),
+});
+
+/** Packer finishes the bag and sends it for a second-person check. */
+export async function completePackJob(
+  actor: Actor & { role: Role },
+  id: string,
+  input: z.output<typeof completePackInput>,
+) {
+  if (!canPackRole(actor.role))
+    throw forbidden("Packing is done by the packing team, a manager, or the owner.");
+  return withTransaction(async (conn) => {
+    const row = await queryOne<SaleRow>(conn, "SELECT * FROM sales WHERE id = ? FOR UPDATE", [id]);
+    if (!row) throw notFound("No invoice with that id.");
+    const job = await queryOne<PackJobRow>(
+      conn,
+      "SELECT stage, packer, checker, bags, scanned_json, missing_json FROM sale_pack_jobs WHERE sale_id = ? FOR UPDATE",
+      [id],
+    );
+    if (!job || job.stage !== "Packing")
+      throw badRequest("Start packing this order before finishing it.");
+    if (job.packer !== actor.name && actor.role === "packer")
+      throw forbidden("Only the packer on this order can finish it.");
+    await run(
+      conn,
+      `UPDATE sale_pack_jobs
+          SET stage = 'Packed', bags = ?, scanned_json = CAST(? AS JSON), missing_json = CAST(? AS JSON)
+        WHERE sale_id = ?`,
+      [input.bags, JSON.stringify(input.scanned), JSON.stringify(input.missing), id],
+    );
+    await run(conn, "UPDATE sales SET status = 'Packed' WHERE id = ?", [id]);
+    await logAudit(conn, actor, {
+      area: "Fulfilment",
+      action: "Packing finished",
+      detail: `${id} · ${input.bags} bag(s) · waiting for check`,
+    });
+    return readSale(conn, id);
+  });
+}
+
+/** A second packer checks the bag; the order becomes ready for a rider. */
+export async function checkPackJob(actor: Actor & { role: Role }, id: string) {
+  if (!canPackRole(actor.role))
+    throw forbidden("Packing checks are done by the packing team, a manager, or the owner.");
+  return withTransaction(async (conn) => {
+    const row = await queryOne<SaleRow>(conn, "SELECT * FROM sales WHERE id = ? FOR UPDATE", [id]);
+    if (!row) throw notFound("No invoice with that id.");
+    const job = await queryOne<PackJobRow>(
+      conn,
+      "SELECT stage, packer, checker, bags, scanned_json, missing_json FROM sale_pack_jobs WHERE sale_id = ? FOR UPDATE",
+      [id],
+    );
+    if (!job || job.stage !== "Packed")
+      throw badRequest("Finish packing before the check.");
+    if (job.packer === actor.name)
+      throw badRequest("A different person must check this bag.");
+    await run(
+      conn,
+      "UPDATE sale_pack_jobs SET stage = 'Verified', checker = ? WHERE sale_id = ?",
+      [actor.name, id],
+    );
+    await run(conn, "UPDATE sales SET status = 'Ready for rider' WHERE id = ?", [id]);
+    await logAudit(conn, actor, {
+      area: "Fulfilment",
+      action: "Packing checked",
+      detail: `${id} · checked by ${actor.name} · ready for rider`,
+    });
+    return readSale(conn, id);
+  });
+}
+
 async function lockedCustomer(
   conn: Db,
   input: SaleInput,
@@ -715,6 +1345,23 @@ async function prepareLines(
       free: line.free,
       take: [{ productId: product.id, units: line.quantity * line.unitsEach }],
     });
+  }
+  // Phone invoices do not take stock yet, but they must not be raised for empty shelves.
+  const needed = new Map<string, number>();
+  for (const line of prepared) {
+    if (!line.productId) continue;
+    for (const part of line.take)
+      needed.set(part.productId, (needed.get(part.productId) ?? 0) + part.units);
+  }
+  for (const productId of [...needed.keys()].sort()) {
+    const product = byId.get(productId)!;
+    const units = needed.get(productId)!;
+    if (product.stock < units)
+      throw badRequest(
+        product.stock <= 0
+          ? `${product.name} is out of stock.`
+          : `${product.name} only has ${product.stock} in stock.`,
+      );
   }
   return prepared;
 }
