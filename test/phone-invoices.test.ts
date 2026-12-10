@@ -44,6 +44,38 @@ describe("WhatsApp phone invoices", () => {
     expect(res.body.payments).toEqual([]);
   });
 
+  it("keeps the delivery location on the invoice and in the order list", async () => {
+    await makeProduct({ id: "PRD-001", name: "Lattafa Khamrah", price: 100, cost: 60, stock: 5 });
+    const sales = await signedIn("sales");
+    const res = await api()
+      .post("/sales/invoices")
+      .set("Authorization", sales.bearer)
+      .send({
+        phone: "0551234567",
+        lines: [{ productId: "PRD-001", quantity: 1, price: 100, free: false }],
+        location: "  East Legon, near the mall  ",
+      });
+    expect(res.status).toBe(201);
+    expect(res.body.location).toBe("East Legon, near the mall");
+    const list = await api().get("/sales").set("Authorization", sales.bearer);
+    expect(list.body.items[0]).toMatchObject({ id: res.body.id, location: "East Legon, near the mall" });
+  });
+
+  it("refuses a phone number that is not 10 digits starting with 0", async () => {
+    await makeProduct({ id: "PRD-001", name: "Lattafa Khamrah", price: 100, cost: 60, stock: 5 });
+    const sales = await signedIn("sales");
+    for (const phone of ["024555014", "02455501411", "2245550141", "+233245550141"]) {
+      const res = await api()
+        .post("/sales/invoices")
+        .set("Authorization", sales.bearer)
+        .send({
+          phone,
+          lines: [{ productId: "PRD-001", quantity: 1, price: 100, free: false }],
+        });
+      expect(res.status, phone).toBe(400);
+    }
+  });
+
   it("opens a new customer from the phone number when none exists yet", async () => {
     await makeProduct({ id: "PRD-001", name: "Lattafa Khamrah", price: 100, cost: 60, stock: 5 });
     const sales = await signedIn("sales");

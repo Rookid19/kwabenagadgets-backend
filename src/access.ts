@@ -12,6 +12,7 @@ export const roles = [
   "payments",
   "packer",
   "cashier",
+  "online_cashier",
   "stock_keeper",
   "rider",
 ] as const;
@@ -25,7 +26,8 @@ export const roleLabels: Record<Role, string> = {
   sales: "Sales",
   payments: "Payments",
   packer: "Packer",
-  cashier: "Cashier",
+  cashier: "POS cashier",
+  online_cashier: "Online cashier",
   stock_keeper: "Stock keeper",
   rider: "Rider",
 };
@@ -36,7 +38,8 @@ export const modules = [
   "dashboard",
   "retail-sales",
   "wholesale-sales",
-  "online-orders",
+  "orders",
+  "online-payments",
   "phone-orders",
   "packing",
   "deliveries",
@@ -72,7 +75,7 @@ export const accessByRole: Record<Role, readonly ModuleSlug[]> = {
     "dashboard",
     "retail-sales",
     "wholesale-sales",
-    "online-orders",
+    "orders",
     "phone-orders",
     "customers",
     "transactions",
@@ -83,7 +86,8 @@ export const accessByRole: Record<Role, readonly ModuleSlug[]> = {
   payments: [
     "home",
     "dashboard",
-    "online-orders",
+    "orders",
+    "online-payments",
     "phone-orders",
     "customers",
     "transactions",
@@ -91,17 +95,19 @@ export const accessByRole: Record<Role, readonly ModuleSlug[]> = {
     "cash-reconciliation",
     "expenses",
   ],
-  packer: ["home", "packing", "online-orders"],
+  packer: ["home", "packing", "orders"],
+  // POS cashier: sells and takes the money at the counter. Online payments are not theirs.
   cashier: [
     "home",
     "dashboard",
     "retail-sales",
-    "phone-orders",
     "customers",
     "transactions",
     "products",
     "cash-reconciliation",
   ],
+  // Online cashier: only checks and confirms WhatsApp/website MoMo payments.
+  online_cashier: ["home", "online-payments", "orders"],
   stock_keeper: [
     "home",
     "dashboard",
@@ -171,5 +177,5 @@ export const canConfirmMomoPayment = among(
   "owner",
   "manager",
   "payments",
-  "cashier",
+  "online_cashier",
 );

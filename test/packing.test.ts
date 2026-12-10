@@ -22,7 +22,7 @@ async function paidInvoice() {
     .post(`/sales/${created.body.id}/payment-proof`)
     .set("Authorization", sales.bearer)
     .send({ fileName: "ama-momo.jpg" });
-  const cashier = await signedIn("cashier");
+  const cashier = await signedIn("online_cashier");
   const paid = await api()
     .post(`/sales/${created.body.id}/confirm-payment`)
     .set("Authorization", cashier.bearer)

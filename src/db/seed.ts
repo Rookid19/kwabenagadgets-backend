@@ -94,6 +94,14 @@ const staff = [
     password: "rider-route",
     role: "rider",
   },
+  {
+    code: "STF-010",
+    name: "Esi Owusu",
+    username: "esi",
+    pin: "1010",
+    password: "online-cashier",
+    role: "online_cashier",
+  },
 ] as const;
 
 const products = [

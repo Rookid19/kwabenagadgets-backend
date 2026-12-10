@@ -1,5 +1,5 @@
 /**
- * Ensures Bernice (sales), Efua (cashier) and Yaw (packer) exist with known PINs.
+ * Ensures Bernice (sales), Efua (POS cashier), Esi (online cashier) and Yaw (packer) exist with known PINs.
  * Run: npx tsx --env-file=.env scripts/ensure-floor-staff.ts
  */
 import { pool, query, run, queryOne } from "../src/db/pool.js";
@@ -30,6 +30,14 @@ const people = [
     role: "packer",
     pin: "6006",
     password: "packing-bay",
+  },
+  {
+    code: "STF-010",
+    name: "Esi Owusu",
+    username: "esi",
+    role: "online_cashier",
+    pin: "1010",
+    password: "online-cashier",
   },
 ] as const;
 
@@ -71,12 +79,12 @@ async function main() {
 
   const max = await queryOne<{ n: number }>(
     pool,
-    "SELECT GREATEST(COALESCE(MAX(CAST(SUBSTRING(code, 5) AS UNSIGNED)), 0), 5) AS n FROM staff",
+    "SELECT GREATEST(COALESCE(MAX(CAST(SUBSTRING(code, 5) AS UNSIGNED)), 0), 10) AS n FROM staff",
   );
   await run(
     pool,
     "INSERT INTO counters (prefix, value) VALUES ('STF-', ?) ON DUPLICATE KEY UPDATE value = GREATEST(value, VALUES(value))",
-    [Number(max?.n ?? 5)],
+    [Number(max?.n ?? 10)],
   );
 }
 

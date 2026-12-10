@@ -164,6 +164,8 @@ export type SaleView = {
   charged: number;
   finalAmount: number | null;
   note: string;
+  /** Where a phone invoice is being delivered. Empty for counter sales. */
+  location: string;
   issuedBy: string;
   createdAt: string;
   lines: {
@@ -191,6 +193,7 @@ export type SaleView = {
     verdict: "Submitted" | "Verified" | "Rejected";
     submittedBy: string;
     reviewedBy: string | null;
+    hasImage: boolean;
   } | null;
 };
 
@@ -206,6 +209,7 @@ type SaleRow = {
   charged: number;
   final_amount: number | null;
   note: string;
+  delivery_location?: string;
   issued_by: string;
   created_at: Date;
 };
@@ -233,6 +237,7 @@ function saleView(
     charged: row.charged,
     finalAmount: row.final_amount,
     note: row.note,
+    location: row.delivery_location ?? "",
     issuedBy: row.issued_by,
     createdAt: row.created_at.toISOString(),
     lines,
@@ -250,12 +255,13 @@ type ProofRow = {
   verdict: "Submitted" | "Verified" | "Rejected";
   submitted_by: string;
   reviewed_by: string | null;
+  has_image?: number;
 };
 
 async function proofOf(db: Db, saleId: string): Promise<SaleView["proof"]> {
   const row = await queryOne<ProofRow>(
     db,
-    "SELECT file_name, note, verdict, submitted_by, reviewed_by FROM sale_payment_proofs WHERE sale_id = ?",
+    "SELECT file_name, note, verdict, submitted_by, reviewed_by, image IS NOT NULL AS has_image FROM sale_payment_proofs WHERE sale_id = ?",
     [saleId],
   );
   if (!row) return null;
@@ -265,6 +271,7 @@ async function proofOf(db: Db, saleId: string): Promise<SaleView["proof"]> {
     verdict: row.verdict,
     submittedBy: row.submitted_by,
     reviewedBy: row.reviewed_by,
+    hasImage: Boolean(row.has_image),
   };
 }
 
@@ -451,6 +458,24 @@ export async function listSales(filter: z.output<typeof saleQuery>) {
       ),
     });
   }
+  const proofRows = ids.length
+    ? await query<ProofRow & { sale_id: string }>(
+        pool,
+        `SELECT sale_id, file_name, note, verdict, submitted_by, reviewed_by, image IS NOT NULL AS has_image
+           FROM sale_payment_proofs WHERE sale_id IN (?)`,
+        [ids],
+      )
+    : [];
+  const proofs = new Map<string, NonNullable<SaleView["proof"]>>();
+  for (const row of proofRows)
+    proofs.set(row.sale_id, {
+      fileName: row.file_name,
+      note: row.note,
+      verdict: row.verdict,
+      submittedBy: row.submitted_by,
+      reviewedBy: row.reviewed_by,
+      hasImage: Boolean(row.has_image),
+    });
   return {
     total: Number(total?.n ?? 0),
     items: rows.map((row) => ({
@@ -463,9 +488,11 @@ export async function listSales(filter: z.output<typeof saleQuery>) {
       status: row.status,
       payment: row.payment,
       charged: row.charged,
+      location: row.delivery_location ?? "",
       issuedBy: row.issued_by,
       createdAt: row.created_at.toISOString(),
       packJob: packJobs.get(row.id) ?? null,
+      proof: proofs.get(row.id) ?? null,
     })),
   };
 }
@@ -794,7 +821,8 @@ function phoneDigits(value: string) {
 
 function phoneKey(value: string) {
   const digits = phoneDigits(value);
-  if (digits.length < 9) throw badRequest("Enter a valid phone number.");
+  if (!/^0\d{9}$/.test(digits))
+    throw badRequest("Enter a 10-digit phone number starting with 0.");
   return digits.slice(-9);
 }
 
@@ -814,6 +842,7 @@ export const phoneInvoiceInput = z.object({
     .default(0),
   finalAmount: amount("Final amount").nullable().optional(),
   note: optionalText(300).default(""),
+  location: optionalText(200).default(""),
 });
 
 export async function createPhoneInvoice(
@@ -889,8 +918,8 @@ export async function createPhoneInvoice(
     const id = await nextCode(conn, "CD-", 4);
     await run(
       conn,
-      `INSERT INTO sales (id, customer_id, customer_name, channel, status, payment, charged, final_amount, note, issued_by)
-       VALUES (?, ?, ?, 'WhatsApp', 'Pending', 'Pending', ?, ?, ?, ?)`,
+      `INSERT INTO sales (id, customer_id, customer_name, channel, status, payment, charged, final_amount, note, delivery_location, issued_by)
+       VALUES (?, ?, ?, 'WhatsApp', 'Pending', 'Pending', ?, ?, ?, ?, ?)`,
       [
         id,
         customer.id,
@@ -900,6 +929,7 @@ export async function createPhoneInvoice(
           ? finalAmount
           : null,
         input.note.trim(),
+        input.location.trim(),
         actor.name,
       ],
     );
@@ -951,10 +981,24 @@ export async function createPhoneInvoice(
   });
 }
 
+const proofImagePattern = /^data:(image\/(?:jpeg|png|webp));base64,([A-Za-z0-9+/]+={0,2})$/;
+const maxProofImageBytes = 3 * 1024 * 1024;
+
 export const paymentProofInput = z.object({
   fileName: text("Screenshot", 200),
   note: optionalText(300).default(""),
+  /** The screenshot as a data URL. The admin shrinks it before it is sent. */
+  image: z.string().max(6_000_000, "That picture is too large.").optional(),
 });
+
+function decodeProofImage(image: string | undefined) {
+  if (!image) return null;
+  const match = proofImagePattern.exec(image);
+  if (!match) throw badRequest("Attach a JPG, PNG or WebP picture.");
+  const data = Buffer.from(match[2]!, "base64");
+  if (data.length > maxProofImageBytes) throw badRequest("That picture is too large. Use one under 3 MB.");
+  return { type: match[1]!, data };
+}
 
 /**
  * Sales attaches the MoMo message screenshot the customer sent.
@@ -984,20 +1028,22 @@ export async function attachPaymentProof(
       throw badRequest("This MoMo payment is already verified.");
     const fileName = input.fileName.trim();
     if (!fileName) throw badRequest("Attach the MoMo screenshot.");
+    const picture = decodeProofImage(input.image);
     if (existing)
       await run(
         conn,
         `UPDATE sale_payment_proofs
-            SET file_name = ?, note = ?, verdict = 'Submitted', submitted_by = ?, reviewed_by = NULL, reviewed_at = NULL
+            SET file_name = ?, note = ?, image = ?, image_type = ?, verdict = 'Submitted',
+                submitted_by = ?, reviewed_by = NULL, reviewed_at = NULL
           WHERE sale_id = ?`,
-        [fileName, input.note.trim(), actor.name, id],
+        [fileName, input.note.trim(), picture?.data ?? null, picture?.type ?? null, actor.name, id],
       );
     else
       await run(
         conn,
-        `INSERT INTO sale_payment_proofs (sale_id, file_name, note, verdict, submitted_by)
-         VALUES (?, ?, ?, 'Submitted', ?)`,
-        [id, fileName, input.note.trim(), actor.name],
+        `INSERT INTO sale_payment_proofs (sale_id, file_name, note, image, image_type, verdict, submitted_by)
+         VALUES (?, ?, ?, ?, ?, 'Submitted', ?)`,
+        [id, fileName, input.note.trim(), picture?.data ?? null, picture?.type ?? null, actor.name],
       );
     if (row.status === "Pending" || row.status === "Accepted")
       await run(conn, "UPDATE sales SET status = 'Awaiting payment' WHERE id = ?", [id]);
@@ -1008,6 +1054,17 @@ export async function attachPaymentProof(
     });
     return readSale(conn, id);
   });
+}
+
+/** The picture sales attached, for whoever checks the payment. */
+export async function proofImageOf(id: string) {
+  const row = await queryOne<{ image: Buffer | null; image_type: string | null }>(
+    pool,
+    "SELECT image, image_type FROM sale_payment_proofs WHERE sale_id = ?",
+    [id],
+  );
+  if (!row?.image || !row.image_type) throw notFound("No screenshot was attached to this invoice.");
+  return { type: row.image_type, data: row.image };
 }
 
 export const confirmPaymentInput = z.object({
@@ -1026,7 +1083,7 @@ export async function confirmMomoPayment(
   input: z.output<typeof confirmPaymentInput>,
 ) {
   if (!canConfirmMomoPayment(actor.role))
-    throw forbidden("A cashier, payments officer, manager, or owner marks MoMo as paid.");
+    throw forbidden("The online cashier, payments officer, manager, or owner marks MoMo as paid.");
   return withTransaction(async (conn) => {
     const row = await queryOne<SaleRow>(conn, "SELECT * FROM sales WHERE id = ? FOR UPDATE", [id]);
     if (!row) throw notFound("No invoice with that id.");
@@ -1044,7 +1101,7 @@ export async function confirmMomoPayment(
       [id],
     );
     if (!proof || proof.verdict === "Rejected")
-      throw badRequest("Sales must attach the MoMo screenshot before the cashier marks it paid.");
+      throw badRequest("Sales must attach the MoMo screenshot before the online cashier marks it paid.");
     await run(
       conn,
       `UPDATE sale_payment_proofs
@@ -1061,9 +1118,11 @@ export async function confirmMomoPayment(
       id,
       round2(row.charged),
     ]);
-    if (input.account === "momo" || input.account === "bank")
+    // The online cashier has no choice: online MoMo always goes into the MoMo wallet.
+    const account = actor.role === "online_cashier" ? "momo" : input.account;
+    if (account === "momo" || account === "bank")
       await postWalletMovement(conn, {
-        account: input.account,
+        account,
         amount: round2(row.charged),
         kind: "Sale",
         reference: id,
@@ -1083,6 +1142,50 @@ export async function confirmMomoPayment(
       area: "Finance",
       action: "MoMo marked paid",
       detail: `${id} · ${money(row.charged)} · ${proof.file_name} · sent to packing`,
+      level: "Sensitive",
+    });
+    return readSale(conn, id);
+  });
+}
+
+export const rejectPaymentInput = z.object({
+  reason: text("Reason", 200),
+});
+
+/**
+ * The online cashier cannot match the MoMo proof to the invoice. It goes back to sales with the
+ * reason in the note, and sales attaches a clearer one.
+ */
+export async function rejectMomoPayment(
+  actor: Actor & { role: Role },
+  id: string,
+  input: z.output<typeof rejectPaymentInput>,
+) {
+  if (!canConfirmMomoPayment(actor.role))
+    throw forbidden("The online cashier, payments officer, manager, or owner checks MoMo payments.");
+  return withTransaction(async (conn) => {
+    const row = await queryOne<SaleRow>(conn, "SELECT * FROM sales WHERE id = ? FOR UPDATE", [id]);
+    if (!row) throw notFound("No invoice with that id.");
+    if (row.payment === "Paid") throw conflict("This invoice is already paid.");
+    const proof = await queryOne<ProofRow>(
+      conn,
+      "SELECT file_name, note, verdict, submitted_by, reviewed_by FROM sale_payment_proofs WHERE sale_id = ? FOR UPDATE",
+      [id],
+    );
+    if (!proof || proof.verdict !== "Submitted")
+      throw badRequest("There is no MoMo proof waiting to be checked.");
+    const reason = input.reason.trim();
+    await run(
+      conn,
+      `UPDATE sale_payment_proofs
+          SET verdict = 'Rejected', note = ?, reviewed_by = ?, reviewed_at = CURRENT_TIMESTAMP(3)
+        WHERE sale_id = ?`,
+      [`Rejected: ${reason}`.slice(0, 300), actor.name, id],
+    );
+    await logAudit(conn, actor, {
+      area: "Finance",
+      action: "MoMo proof rejected",
+      detail: `${id} · ${proof.file_name} · ${reason}`,
       level: "Sensitive",
     });
     return readSale(conn, id);
