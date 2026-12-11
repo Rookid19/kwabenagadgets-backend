@@ -37,9 +37,13 @@ import { lockComboForSale } from "../combos/service.js";
 import { recordTillMovement, requireOpenTill } from "../tills/service.js";
 
 const canPackRole = (role: Role) =>
-  role === "super_admin" || role === "owner" || role === "manager" || role === "packer";
+  role === "super_admin" ||
+  role === "owner" ||
+  role === "manager" ||
+  role === "packer";
 
-const packLabel = (units: number) => (units === 1 ? "Each" : `Pack of ${units}`);
+const packLabel = (units: number) =>
+  units === 1 ? "Each" : `Pack of ${units}`;
 
 /** Packs the counter offers. Retail and wholesale both sell by the unit for now. */
 function packsFor(_productId: string, _channel: "Retail" | "Wholesale") {
@@ -166,6 +170,10 @@ export type SaleView = {
   note: string;
   /** Where a phone invoice is being delivered. Empty for counter sales. */
   location: string;
+  /** Sent to the cashier unpaid. The rider collects the money on delivery. */
+  cashOnDelivery: boolean;
+  /** The rider who took this order for delivery, once one has. */
+  rider: string | null;
   issuedBy: string;
   createdAt: string;
   lines: {
@@ -210,6 +218,8 @@ type SaleRow = {
   final_amount: number | null;
   note: string;
   delivery_location?: string;
+  cash_on_delivery?: number;
+  rider?: string | null;
   issued_by: string;
   created_at: Date;
 };
@@ -238,6 +248,8 @@ function saleView(
     finalAmount: row.final_amount,
     note: row.note,
     location: row.delivery_location ?? "",
+    cashOnDelivery: Boolean(row.cash_on_delivery),
+    rider: row.rider ?? null,
     issuedBy: row.issued_by,
     createdAt: row.created_at.toISOString(),
     lines,
@@ -315,9 +327,15 @@ async function packJobOf(db: Db, saleId: string): Promise<SaleView["packJob"]> {
     packer: row.packer,
     checker: row.checker,
     bags: row.bags,
-    scanned: asRecord(typeof row.scanned_json === "string" ? JSON.parse(row.scanned_json) : row.scanned_json),
+    scanned: asRecord(
+      typeof row.scanned_json === "string"
+        ? JSON.parse(row.scanned_json)
+        : row.scanned_json,
+    ),
     missing: asStringRecord(
-      typeof row.missing_json === "string" ? JSON.parse(row.missing_json) : row.missing_json,
+      typeof row.missing_json === "string"
+        ? JSON.parse(row.missing_json)
+        : row.missing_json,
     ),
   };
 }
@@ -451,10 +469,14 @@ export async function listSales(filter: z.output<typeof saleQuery>) {
       checker: row.checker,
       bags: row.bags,
       scanned: asRecord(
-        typeof row.scanned_json === "string" ? JSON.parse(row.scanned_json) : row.scanned_json,
+        typeof row.scanned_json === "string"
+          ? JSON.parse(row.scanned_json)
+          : row.scanned_json,
       ),
       missing: asStringRecord(
-        typeof row.missing_json === "string" ? JSON.parse(row.missing_json) : row.missing_json,
+        typeof row.missing_json === "string"
+          ? JSON.parse(row.missing_json)
+          : row.missing_json,
       ),
     });
   }
@@ -489,6 +511,8 @@ export async function listSales(filter: z.output<typeof saleQuery>) {
       payment: row.payment,
       charged: row.charged,
       location: row.delivery_location ?? "",
+      cashOnDelivery: Boolean(row.cash_on_delivery),
+      rider: row.rider ?? null,
       issuedBy: row.issued_by,
       createdAt: row.created_at.toISOString(),
       packJob: packJobs.get(row.id) ?? null,
@@ -510,7 +534,9 @@ export async function returnSale(actor: Actor & { role: Role }, id: string) {
     );
     if (!row) throw notFound("No sale with that id.");
     if (row.status === "Pending" || row.channel === "WhatsApp")
-      throw badRequest("A pending WhatsApp invoice cannot be returned from the counter.");
+      throw badRequest(
+        "A pending WhatsApp invoice cannot be returned from the counter.",
+      );
     const screen =
       row.channel === "Retail" ? "retail-sales" : "wholesale-sales";
     if (!canAccess(actor.role, screen))
@@ -760,7 +786,10 @@ export async function createSale(
     const taken = new Map<string, number>();
     for (const line of prepared)
       for (const part of line.take)
-        taken.set(part.productId, (taken.get(part.productId) ?? 0) + part.units);
+        taken.set(
+          part.productId,
+          (taken.get(part.productId) ?? 0) + part.units,
+        );
     for (const productId of [...taken.keys()].sort()) {
       const units = taken.get(productId)!;
       await moveStock(conn, productId, -units, {
@@ -843,6 +872,8 @@ export const phoneInvoiceInput = z.object({
   finalAmount: amount("Final amount").nullable().optional(),
   note: optionalText(300).default(""),
   location: optionalText(200).default(""),
+  /** Within Accra: send to the cashier unpaid. The rider collects on delivery. */
+  cashOnDelivery: z.boolean().default(false),
 });
 
 export async function createPhoneInvoice(
@@ -906,7 +937,9 @@ export async function createPhoneInvoice(
     const beforeFinal = round2(itemsTotal + deliveryFee);
     const finalAmount = input.finalAmount ?? null;
     if (finalAmount !== null && finalAmount > beforeFinal + 0.001)
-      throw badRequest("The final amount cannot be more than the invoice total.");
+      throw badRequest(
+        "The final amount cannot be more than the invoice total.",
+      );
     const charged = round2(finalAmount ?? beforeFinal);
     const expected = round2(
       prepared.reduce((sum, line) => sum + lineExpected(line), 0) + deliveryFee,
@@ -918,8 +951,8 @@ export async function createPhoneInvoice(
     const id = await nextCode(conn, "CD-", 4);
     await run(
       conn,
-      `INSERT INTO sales (id, customer_id, customer_name, channel, status, payment, charged, final_amount, note, delivery_location, issued_by)
-       VALUES (?, ?, ?, 'WhatsApp', 'Pending', 'Pending', ?, ?, ?, ?, ?)`,
+      `INSERT INTO sales (id, customer_id, customer_name, channel, status, payment, charged, final_amount, note, delivery_location, cash_on_delivery, issued_by)
+       VALUES (?, ?, ?, 'WhatsApp', 'Pending', 'Pending', ?, ?, ?, ?, ?, ?)`,
       [
         id,
         customer.id,
@@ -930,6 +963,7 @@ export async function createPhoneInvoice(
           : null,
         input.note.trim(),
         input.location.trim(),
+        input.cashOnDelivery ? 1 : 0,
         actor.name,
       ],
     );
@@ -968,7 +1002,9 @@ export async function createPhoneInvoice(
     await logAudit(conn, actor, {
       area: "Sales",
       action: "Phone invoice created",
-      detail: `${id} · ${money(charged)} · WhatsApp · awaiting payment`,
+      detail: input.cashOnDelivery
+        ? `${id} · ${money(charged)} · WhatsApp · cash on delivery · sent to cashier`
+        : `${id} · ${money(charged)} · WhatsApp · awaiting payment`,
     });
     if (givenAway > 0.001)
       await logAudit(conn, actor, {
@@ -981,7 +1017,8 @@ export async function createPhoneInvoice(
   });
 }
 
-const proofImagePattern = /^data:(image\/(?:jpeg|png|webp));base64,([A-Za-z0-9+/]+={0,2})$/;
+const proofImagePattern =
+  /^data:(image\/(?:jpeg|png|webp));base64,([A-Za-z0-9+/]+={0,2})$/;
 const maxProofImageBytes = 3 * 1024 * 1024;
 
 export const paymentProofInput = z.object({
@@ -996,7 +1033,8 @@ function decodeProofImage(image: string | undefined) {
   const match = proofImagePattern.exec(image);
   if (!match) throw badRequest("Attach a JPG, PNG or WebP picture.");
   const data = Buffer.from(match[2]!, "base64");
-  if (data.length > maxProofImageBytes) throw badRequest("That picture is too large. Use one under 3 MB.");
+  if (data.length > maxProofImageBytes)
+    throw badRequest("That picture is too large. Use one under 3 MB.");
   return { type: match[1]!, data };
 }
 
@@ -1010,13 +1048,20 @@ export async function attachPaymentProof(
   input: z.output<typeof paymentProofInput>,
 ) {
   if (!canAccess(actor.role, "phone-orders"))
-    throw forbidden("Your role cannot attach MoMo screenshots to phone invoices.");
+    throw forbidden(
+      "Your role cannot attach MoMo screenshots to phone invoices.",
+    );
   return withTransaction(async (conn) => {
-    const row = await queryOne<SaleRow>(conn, "SELECT * FROM sales WHERE id = ? FOR UPDATE", [id]);
+    const row = await queryOne<SaleRow>(
+      conn,
+      "SELECT * FROM sales WHERE id = ? FOR UPDATE",
+      [id],
+    );
     if (!row) throw notFound("No invoice with that id.");
     if (row.channel !== "WhatsApp")
       throw badRequest("MoMo screenshots go with WhatsApp invoices.");
-    if (row.payment === "Paid") throw badRequest("This invoice is already paid.");
+    if (row.payment === "Paid")
+      throw badRequest("This invoice is already paid.");
     if (row.status === "Cancelled" || row.status === "Returned")
       throw badRequest("This invoice is closed.");
     const existing = await queryOne<{ verdict: string }>(
@@ -1036,17 +1081,35 @@ export async function attachPaymentProof(
             SET file_name = ?, note = ?, image = ?, image_type = ?, verdict = 'Submitted',
                 submitted_by = ?, reviewed_by = NULL, reviewed_at = NULL
           WHERE sale_id = ?`,
-        [fileName, input.note.trim(), picture?.data ?? null, picture?.type ?? null, actor.name, id],
+        [
+          fileName,
+          input.note.trim(),
+          picture?.data ?? null,
+          picture?.type ?? null,
+          actor.name,
+          id,
+        ],
       );
     else
       await run(
         conn,
         `INSERT INTO sale_payment_proofs (sale_id, file_name, note, image, image_type, verdict, submitted_by)
          VALUES (?, ?, ?, ?, ?, 'Submitted', ?)`,
-        [id, fileName, input.note.trim(), picture?.data ?? null, picture?.type ?? null, actor.name],
+        [
+          id,
+          fileName,
+          input.note.trim(),
+          picture?.data ?? null,
+          picture?.type ?? null,
+          actor.name,
+        ],
       );
     if (row.status === "Pending" || row.status === "Accepted")
-      await run(conn, "UPDATE sales SET status = 'Awaiting payment' WHERE id = ?", [id]);
+      await run(
+        conn,
+        "UPDATE sales SET status = 'Awaiting payment' WHERE id = ?",
+        [id],
+      );
     await logAudit(conn, actor, {
       area: "Sales",
       action: "MoMo screenshot attached",
@@ -1058,19 +1121,25 @@ export async function attachPaymentProof(
 
 /** The picture sales attached, for whoever checks the payment. */
 export async function proofImageOf(id: string) {
-  const row = await queryOne<{ image: Buffer | null; image_type: string | null }>(
+  const row = await queryOne<{
+    image: Buffer | null;
+    image_type: string | null;
+  }>(
     pool,
     "SELECT image, image_type FROM sale_payment_proofs WHERE sale_id = ?",
     [id],
   );
-  if (!row?.image || !row.image_type) throw notFound("No screenshot was attached to this invoice.");
+  if (!row?.image || !row.image_type)
+    throw notFound("No screenshot was attached to this invoice.");
   return { type: row.image_type, data: row.image };
 }
 
 export const confirmPaymentInput = z.object({
-  account: z.enum(["momo", "bank", "cash"], {
-    error: "Choose where the MoMo money landed.",
-  }).default("momo"),
+  account: z
+    .enum(["momo", "bank", "cash"], {
+      error: "Choose where the MoMo money landed.",
+    })
+    .default("momo"),
 });
 
 /**
@@ -1083,25 +1152,36 @@ export async function confirmMomoPayment(
   input: z.output<typeof confirmPaymentInput>,
 ) {
   if (!canConfirmMomoPayment(actor.role))
-    throw forbidden("The online cashier, payments officer, manager, or owner marks MoMo as paid.");
+    throw forbidden(
+      "The online cashier, payments officer, manager, or owner marks MoMo as paid.",
+    );
   return withTransaction(async (conn) => {
-    const row = await queryOne<SaleRow>(conn, "SELECT * FROM sales WHERE id = ? FOR UPDATE", [id]);
+    const row = await queryOne<SaleRow>(
+      conn,
+      "SELECT * FROM sales WHERE id = ? FOR UPDATE",
+      [id],
+    );
     if (!row) throw notFound("No invoice with that id.");
     if (row.channel !== "WhatsApp")
-      throw badRequest("Only WhatsApp invoices use MoMo screenshot confirmation.");
+      throw badRequest(
+        "Only WhatsApp invoices use MoMo screenshot confirmation.",
+      );
     if (row.payment === "Paid") throw conflict("This invoice is already paid.");
     const ready =
       row.status === "Pending" ||
       row.status === "Awaiting payment" ||
       row.status === "Accepted";
-    if (!ready) throw badRequest("This invoice is not waiting for a MoMo check.");
+    if (!ready)
+      throw badRequest("This invoice is not waiting for a MoMo check.");
     const proof = await queryOne<ProofRow & { id: number }>(
       conn,
       "SELECT id, file_name, note, verdict, submitted_by, reviewed_by FROM sale_payment_proofs WHERE sale_id = ? FOR UPDATE",
       [id],
     );
     if (!proof || proof.verdict === "Rejected")
-      throw badRequest("Sales must attach the MoMo screenshot before the online cashier marks it paid.");
+      throw badRequest(
+        "Sales must attach the MoMo screenshot before the online cashier marks it paid.",
+      );
     await run(
       conn,
       `UPDATE sale_payment_proofs
@@ -1114,10 +1194,11 @@ export async function confirmMomoPayment(
       "UPDATE sales SET status = 'Ready for packing', payment = 'Paid' WHERE id = ?",
       [id],
     );
-    await run(conn, "INSERT INTO sale_payments (sale_id, method, amount) VALUES (?, 'MoMo', ?)", [
-      id,
-      round2(row.charged),
-    ]);
+    await run(
+      conn,
+      "INSERT INTO sale_payments (sale_id, method, amount) VALUES (?, 'MoMo', ?)",
+      [id, round2(row.charged)],
+    );
     // The online cashier has no choice: online MoMo always goes into the MoMo wallet.
     const account = actor.role === "online_cashier" ? "momo" : input.account;
     if (account === "momo" || account === "bank")
@@ -1148,6 +1229,101 @@ export async function confirmMomoPayment(
   });
 }
 
+/**
+ * Sales sends an invoice for a Within Accra address to the online cashier as cash on delivery,
+ * before any payment. It then shows in the cashier's cash-on-delivery list.
+ */
+export async function sendToCashierCod(
+  actor: Actor & { role: Role },
+  id: string,
+) {
+  if (!canAccess(actor.role, "phone-orders"))
+    throw forbidden("Your role cannot send phone invoices to the cashier.");
+  return withTransaction(async (conn) => {
+    const row = await queryOne<SaleRow>(
+      conn,
+      "SELECT * FROM sales WHERE id = ? FOR UPDATE",
+      [id],
+    );
+    if (!row) throw notFound("No invoice with that id.");
+    if (row.channel !== "WhatsApp")
+      throw badRequest(
+        "Only WhatsApp invoices can be sent to the cashier this way.",
+      );
+    if (row.payment === "Paid") throw conflict("This invoice is already paid.");
+    if (row.status === "Cancelled" || row.status === "Returned")
+      throw badRequest("This invoice is closed.");
+    if (!/^Within Accra\b/.test(row.delivery_location ?? ""))
+      throw badRequest("Pay on delivery is only for Within Accra deliveries.");
+    if (row.cash_on_delivery) return readSale(conn, id);
+    const proof = await queryOne<{ verdict: string }>(
+      conn,
+      "SELECT verdict FROM sale_payment_proofs WHERE sale_id = ?",
+      [id],
+    );
+    if (proof && proof.verdict !== "Rejected")
+      throw badRequest(
+        "A MoMo screenshot is already with the cashier for this invoice.",
+      );
+    await run(
+      conn,
+      "UPDATE sales SET cash_on_delivery = 1, status = 'Pending' WHERE id = ?",
+      [id],
+    );
+    await logAudit(conn, actor, {
+      area: "Sales",
+      action: "Sent to cashier, cash on delivery",
+      detail: `${id} · ${money(row.charged)} unpaid · Within Accra · pay on delivery`,
+    });
+    return readSale(conn, id);
+  });
+}
+
+/**
+ * Cash on delivery: the online cashier approves an unpaid invoice for packing. No MoMo proof is
+ * needed and no money is posted. The rider collects it at the door.
+ */
+export async function approveCashOnDelivery(
+  actor: Actor & { role: Role },
+  id: string,
+) {
+  if (!canConfirmMomoPayment(actor.role))
+    throw forbidden(
+      "The online cashier, payments officer, manager, or owner approves cash-on-delivery orders.",
+    );
+  return withTransaction(async (conn) => {
+    const row = await queryOne<SaleRow>(
+      conn,
+      "SELECT * FROM sales WHERE id = ? FOR UPDATE",
+      [id],
+    );
+    if (!row) throw notFound("No invoice with that id.");
+    if (row.channel !== "WhatsApp" || !row.cash_on_delivery)
+      throw badRequest(
+        "Only cash-on-delivery invoices can be approved without a payment proof.",
+      );
+    if (row.payment === "Paid") throw conflict("This invoice is already paid.");
+    const waiting =
+      row.status === "Pending" ||
+      row.status === "Awaiting payment" ||
+      row.status === "Accepted";
+    if (!waiting)
+      throw badRequest("This invoice is not waiting for the cashier.");
+    await run(
+      conn,
+      "UPDATE sales SET status = 'Ready for packing' WHERE id = ?",
+      [id],
+    );
+    await logAudit(conn, actor, {
+      area: "Sales",
+      action: "Cash on delivery approved",
+      detail: `${id} · ${money(row.charged)} unpaid · sent to packing · rider collects`,
+      level: "Sensitive",
+    });
+    return readSale(conn, id);
+  });
+}
+
 export const rejectPaymentInput = z.object({
   reason: text("Reason", 200),
 });
@@ -1162,9 +1338,15 @@ export async function rejectMomoPayment(
   input: z.output<typeof rejectPaymentInput>,
 ) {
   if (!canConfirmMomoPayment(actor.role))
-    throw forbidden("The online cashier, payments officer, manager, or owner checks MoMo payments.");
+    throw forbidden(
+      "The online cashier, payments officer, manager, or owner checks MoMo payments.",
+    );
   return withTransaction(async (conn) => {
-    const row = await queryOne<SaleRow>(conn, "SELECT * FROM sales WHERE id = ? FOR UPDATE", [id]);
+    const row = await queryOne<SaleRow>(
+      conn,
+      "SELECT * FROM sales WHERE id = ? FOR UPDATE",
+      [id],
+    );
     if (!row) throw notFound("No invoice with that id.");
     if (row.payment === "Paid") throw conflict("This invoice is already paid.");
     const proof = await queryOne<ProofRow>(
@@ -1235,18 +1417,26 @@ async function unitsNeeded(conn: Db, saleId: string) {
  */
 export async function startPackJob(actor: Actor & { role: Role }, id: string) {
   if (!canPackRole(actor.role))
-    throw forbidden("Packing is done by the packing team, a manager, or the owner.");
+    throw forbidden(
+      "Packing is done by the packing team, a manager, or the owner.",
+    );
   return withTransaction(async (conn) => {
-    const row = await queryOne<SaleRow>(conn, "SELECT * FROM sales WHERE id = ? FOR UPDATE", [id]);
+    const row = await queryOne<SaleRow>(
+      conn,
+      "SELECT * FROM sales WHERE id = ? FOR UPDATE",
+      [id],
+    );
     if (!row) throw notFound("No invoice with that id.");
     if (row.channel !== "WhatsApp")
       throw badRequest("Only WhatsApp invoices are packed from this list.");
-    if (row.payment !== "Paid") throw badRequest("Only paid invoices go to packing.");
+    if (row.payment !== "Paid" && !row.cash_on_delivery)
+      throw badRequest("Only paid or cash-on-delivery invoices go to packing.");
     const packable =
       row.status === "Payment checked" ||
       row.status === "Ready for packing" ||
       row.status === "Packing";
-    if (!packable) throw badRequest("This invoice is not on the packing list yet.");
+    if (!packable)
+      throw badRequest("This invoice is not on the packing list yet.");
 
     const existing = await queryOne<PackJobRow>(
       conn,
@@ -1273,7 +1463,7 @@ export async function startPackJob(actor: Actor & { role: Role }, id: string) {
       await run(
         conn,
         `INSERT INTO sale_pack_jobs (sale_id, stage, packer, bags, scanned_json, missing_json)
-         VALUES (?, 'Packing', ?, 0, CAST('{}' AS JSON), CAST('{}' AS JSON))`,
+         VALUES (?, 'Packing', ?, 0, '{}', '{}')`,
         [id, actor.name],
       );
     }
@@ -1300,9 +1490,15 @@ export async function completePackJob(
   input: z.output<typeof completePackInput>,
 ) {
   if (!canPackRole(actor.role))
-    throw forbidden("Packing is done by the packing team, a manager, or the owner.");
+    throw forbidden(
+      "Packing is done by the packing team, a manager, or the owner.",
+    );
   return withTransaction(async (conn) => {
-    const row = await queryOne<SaleRow>(conn, "SELECT * FROM sales WHERE id = ? FOR UPDATE", [id]);
+    const row = await queryOne<SaleRow>(
+      conn,
+      "SELECT * FROM sales WHERE id = ? FOR UPDATE",
+      [id],
+    );
     if (!row) throw notFound("No invoice with that id.");
     const job = await queryOne<PackJobRow>(
       conn,
@@ -1316,9 +1512,14 @@ export async function completePackJob(
     await run(
       conn,
       `UPDATE sale_pack_jobs
-          SET stage = 'Packed', bags = ?, scanned_json = CAST(? AS JSON), missing_json = CAST(? AS JSON)
+          SET stage = 'Packed', bags = ?, scanned_json = ?, missing_json = ?
         WHERE sale_id = ?`,
-      [input.bags, JSON.stringify(input.scanned), JSON.stringify(input.missing), id],
+      [
+        input.bags,
+        JSON.stringify(input.scanned),
+        JSON.stringify(input.missing),
+        id,
+      ],
     );
     await run(conn, "UPDATE sales SET status = 'Packed' WHERE id = ?", [id]);
     await logAudit(conn, actor, {
@@ -1330,12 +1531,51 @@ export async function completePackJob(
   });
 }
 
+/**
+ * The packer un-ticks "packed" before anyone has checked it. The order goes back to packing, with
+ * the scanned items and bags kept. Once it is checked it cannot be undone here.
+ */
+export async function undoPackJob(actor: Actor & { role: Role }, id: string) {
+  if (!canPackRole(actor.role))
+    throw forbidden("Packing is done by the packing team, a manager, or the owner.");
+  return withTransaction(async (conn) => {
+    const row = await queryOne<SaleRow>(conn, "SELECT * FROM sales WHERE id = ? FOR UPDATE", [id]);
+    if (!row) throw notFound("No invoice with that id.");
+    const job = await queryOne<PackJobRow>(
+      conn,
+      "SELECT stage, packer, checker, bags, scanned_json, missing_json FROM sale_pack_jobs WHERE sale_id = ? FOR UPDATE",
+      [id],
+    );
+    if (!job) throw badRequest("This order has not been packed.");
+    if (job.stage === "Verified")
+      throw badRequest("This order has already been checked, so it cannot be un-packed.");
+    if (job.stage !== "Packed") throw badRequest("This order is not marked packed.");
+    if (job.packer !== actor.name && actor.role === "packer")
+      throw forbidden("Only the packer who ticked this order can un-tick it.");
+    if (row.rider) throw conflict(`${row.rider} has already taken this order for delivery.`);
+    await run(conn, "UPDATE sale_pack_jobs SET stage = 'Packing' WHERE sale_id = ?", [id]);
+    await run(conn, "UPDATE sales SET status = 'Packing' WHERE id = ?", [id]);
+    await logAudit(conn, actor, {
+      area: "Fulfilment",
+      action: "Packed un-ticked",
+      detail: `${id} · un-ticked by ${actor.name} · back to packing`,
+    });
+    return readSale(conn, id);
+  });
+}
+
 /** A second packer checks the bag; the order becomes ready for a rider. */
 export async function checkPackJob(actor: Actor & { role: Role }, id: string) {
   if (!canPackRole(actor.role))
-    throw forbidden("Packing checks are done by the packing team, a manager, or the owner.");
+    throw forbidden(
+      "Packing checks are done by the packing team, a manager, or the owner.",
+    );
   return withTransaction(async (conn) => {
-    const row = await queryOne<SaleRow>(conn, "SELECT * FROM sales WHERE id = ? FOR UPDATE", [id]);
+    const row = await queryOne<SaleRow>(
+      conn,
+      "SELECT * FROM sales WHERE id = ? FOR UPDATE",
+      [id],
+    );
     if (!row) throw notFound("No invoice with that id.");
     const job = await queryOne<PackJobRow>(
       conn,
@@ -1351,7 +1591,11 @@ export async function checkPackJob(actor: Actor & { role: Role }, id: string) {
       "UPDATE sale_pack_jobs SET stage = 'Verified', checker = ? WHERE sale_id = ?",
       [actor.name, id],
     );
-    await run(conn, "UPDATE sales SET status = 'Ready for rider' WHERE id = ?", [id]);
+    await run(
+      conn,
+      "UPDATE sales SET status = 'Ready for rider' WHERE id = ?",
+      [id],
+    );
     await logAudit(conn, actor, {
       area: "Fulfilment",
       action: "Packing checked",
@@ -1404,7 +1648,9 @@ async function prepareLines(
       const combo = await lockComboForSale(conn, line.comboId, line.quantity);
       const listPrice = combo.price;
       if (line.price > listPrice + 0.001)
-        throw badRequest(`${combo.name} cannot be charged above its combo price.`);
+        throw badRequest(
+          `${combo.name} cannot be charged above its combo price.`,
+        );
       prepared.push({
         productId: null,
         comboId: combo.id,
@@ -1426,7 +1672,9 @@ async function prepareLines(
     if (!product || !product.active)
       throw notFound("Choose a product that is still for sale.");
     if (!packsFor(product.id, input.channel).includes(line.unitsEach))
-      throw badRequest(`${product.name} is not sold in packs of ${line.unitsEach}.`);
+      throw badRequest(
+        `${product.name} is not sold in packs of ${line.unitsEach}.`,
+      );
     const shelf =
       input.channel === "Wholesale" ? product.wholesale_price : product.price;
     if (shelf === null || product.cost === null)
@@ -1435,7 +1683,9 @@ async function prepareLines(
       );
     const listPrice = round2(Number(shelf) * line.unitsEach);
     if (!line.free && line.price > listPrice + 0.001)
-      throw badRequest(`${product.name} cannot be charged above its shelf price.`);
+      throw badRequest(
+        `${product.name} cannot be charged above its shelf price.`,
+      );
     prepared.push({
       productId: product.id,
       comboId: null,
@@ -1454,7 +1704,10 @@ async function prepareLines(
   for (const line of prepared) {
     if (!line.productId) continue;
     for (const part of line.take)
-      needed.set(part.productId, (needed.get(part.productId) ?? 0) + part.units);
+      needed.set(
+        part.productId,
+        (needed.get(part.productId) ?? 0) + part.units,
+      );
   }
   for (const productId of [...needed.keys()].sort()) {
     const product = byId.get(productId)!;

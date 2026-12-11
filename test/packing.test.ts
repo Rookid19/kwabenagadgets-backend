@@ -100,4 +100,30 @@ describe("packing bay after MoMo paid", () => {
         .status,
     ).toBe(409);
   });
+
+  it("lets the packer un-tick packed before the check, and not after", async () => {
+    const { id } = await paidInvoice();
+    const packer = await signedIn("packer", { name: "Yaw Pack" });
+    const other = await signedIn("packer", { name: "Akosua Pack" });
+    const post = (path: string, who: { bearer: string }, body: object = {}) =>
+      api().post(`/sales/${id}/${path}`).set("Authorization", who.bearer).send(body);
+
+    expect((await post("pack/undo", packer)).status).toBe(400);
+    await post("pack/start", packer);
+    await post("pack/complete", packer, { bags: 1, scanned: { "PRD-001": 2 }, missing: {} });
+
+    expect((await post("pack/undo", other)).status).toBe(403);
+    const undone = await post("pack/undo", packer);
+    expect(undone.status).toBe(200);
+    expect(undone.body).toMatchObject({
+      status: "Packing",
+      packJob: { stage: "Packing", packer: packer.name, bags: 1, scanned: { "PRD-001": 2 } },
+    });
+    expect(await stockOf("PRD-001")).toBe(8);
+
+    await post("pack/complete", packer, { bags: 1, scanned: { "PRD-001": 2 }, missing: {} });
+    expect((await post("pack/check", other)).status).toBe(200);
+    const late = await post("pack/undo", packer);
+    expect(late.status).toBe(400);
+  });
 });

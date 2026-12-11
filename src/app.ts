@@ -8,6 +8,7 @@ import { authRouter } from "./modules/auth/routes.js";
 import { productsRouter } from "./modules/catalogue/routes.js";
 import { combosRouter } from "./modules/combos/routes.js";
 import { customersRouter } from "./modules/customers/routes.js";
+import { deliveriesRouter } from "./modules/deliveries/routes.js";
 import {
   purchaseOrdersRouter,
   suppliersRouter,
@@ -38,6 +39,7 @@ export function createApp() {
   app.use("/purchase-orders", purchaseOrdersRouter);
   app.use("/customers", customersRouter);
   app.use("/sales", salesRouter);
+  app.use("/deliveries", deliveriesRouter);
   app.use("/tills", tillsRouter);
   app.use("/accounts", accountsRouter);
 
