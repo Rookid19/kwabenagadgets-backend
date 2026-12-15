@@ -38,10 +38,10 @@ async function invoice(cashOnDelivery: boolean) {
 }
 
 describe("cash on delivery (within Accra)", () => {
-  it("creates a pending, unpaid invoice flagged for the cashier, with no proof", async () => {
+  it("creates an unpaid invoice ready for packing, with no proof", async () => {
     const { body } = await invoice(true);
     expect(body).toMatchObject({
-      status: "Pending",
+      status: "Ready for packing",
       payment: "Pending",
       cashOnDelivery: true,
       proof: null,
@@ -53,26 +53,14 @@ describe("cash on delivery (within Accra)", () => {
     expect(body.cashOnDelivery).toBe(false);
   });
 
-  it("lets the online cashier approve it for packing without a screenshot, posting no money", async () => {
+  it("lets the packer start it unpaid without a cashier approval", async () => {
     const { id } = await invoice(true);
-    const online = await signedIn("online_cashier");
-    const approved = await api()
-      .post(`/sales/${id}/approve-cod`)
-      .set("Authorization", online.bearer);
-    expect(approved.status).toBe(200);
-    expect(approved.body).toMatchObject({
-      status: "Ready for packing",
-      payment: "Pending",
-      cashOnDelivery: true,
-      proof: null,
-    });
     const moved = await queryOne<{ n: number }>(
       pool,
       "SELECT COUNT(*) AS n FROM account_movements",
     );
     expect(Number(moved?.n)).toBe(0);
 
-    // The packer can now start it even though it is unpaid.
     const packer = await signedIn("packer");
     const started = await api()
       .post(`/sales/${id}/pack/start`)
@@ -169,7 +157,7 @@ async function plainInvoice(location: string) {
 }
 
 describe("marking an existing Within Accra invoice pay on delivery", () => {
-  it("lets sales send it to the cashier before any payment, then the cashier approves it", async () => {
+  it("lets sales mark it pay on delivery and send it straight to packing", async () => {
     const { sales, id } = await plainInvoice("Within Accra · Madina");
     const sent = await api()
       .post(`/sales/${id}/pay-on-delivery`)
@@ -178,16 +166,7 @@ describe("marking an existing Within Accra invoice pay on delivery", () => {
     expect(sent.body).toMatchObject({
       cashOnDelivery: true,
       payment: "Pending",
-      status: "Pending",
-    });
-    const online = await signedIn("online_cashier");
-    const approved = await api()
-      .post(`/sales/${id}/approve-cod`)
-      .set("Authorization", online.bearer);
-    expect(approved.status).toBe(200);
-    expect(approved.body).toMatchObject({
       status: "Ready for packing",
-      payment: "Pending",
     });
   });
 
@@ -216,5 +195,52 @@ describe("marking an existing Within Accra invoice pay on delivery", () => {
       .post(`/sales/${id}/pay-on-delivery`)
       .set("Authorization", sales.bearer);
     expect(sent.status).toBe(400);
+  });
+});
+
+describe("delivery fee on orders", () => {
+  it("returns the delivery fee on create and in the list", async () => {
+    const sales = await signedIn("sales");
+    const created = await api()
+      .post("/sales/invoices")
+      .set("Authorization", sales.bearer)
+      .send({
+        phone: "0245550141",
+        lines: [{ productId: "PRD-001", quantity: 1, price: 100, free: false }],
+        deliveryFee: 15,
+        location: "Within Accra · Osu",
+      });
+    expect(created.status).toBe(201);
+    expect(created.body.deliveryFee).toBe(15);
+    expect(created.body.charged).toBe(115);
+
+    const online = await signedIn("online_cashier");
+    const list = await api()
+      .get("/sales?limit=50")
+      .set("Authorization", online.bearer);
+    const row = list.body.items.find((item: { id: string }) => item.id === created.body.id);
+    expect(row.deliveryFee).toBe(15);
+  });
+});
+
+describe("MoMo paid while the rider has the order", () => {
+  it("marks paid without sending the order back to packing", async () => {
+    const { sales, id } = await invoice(true);
+    const packer = await signedIn("packer");
+    await api().post(`/sales/${id}/pack/start`).set("Authorization", packer.bearer).send({});
+    // Attach a MoMo proof while packing (customer paid the shop).
+    const proof = await api()
+      .post(`/sales/${id}/payment-proof`)
+      .set("Authorization", sales.bearer)
+      .send({ fileName: "door-momo.png", note: "Paid at door to shop" });
+    expect(proof.status).toBe(200);
+
+    const online = await signedIn("online_cashier");
+    const paid = await api()
+      .post(`/sales/${id}/confirm-payment`)
+      .set("Authorization", online.bearer)
+      .send({ account: "momo" });
+    expect(paid.status).toBe(200);
+    expect(paid.body).toMatchObject({ payment: "Paid", status: "Packing", cashOnDelivery: true });
   });
 });

@@ -15,6 +15,7 @@ export const roles = [
   "online_cashier",
   "stock_keeper",
   "rider",
+  "online_delivery",
 ] as const;
 
 export type Role = (typeof roles)[number];
@@ -30,6 +31,7 @@ export const roleLabels: Record<Role, string> = {
   online_cashier: "Online cashier",
   stock_keeper: "Stock keeper",
   rider: "Rider",
+  online_delivery: "Online delivery",
 };
 
 /** Every screen in the admin sidebar, by slug. */
@@ -47,6 +49,7 @@ export const modules = [
   "transactions",
   "promotions",
   "products",
+  "scents",
   "pricing",
   "combos",
   "stock",
@@ -80,6 +83,7 @@ export const accessByRole: Record<Role, readonly ModuleSlug[]> = {
     "customers",
     "transactions",
     "products",
+    "scents",
     "promotions",
     "warranty",
   ],
@@ -104,6 +108,7 @@ export const accessByRole: Record<Role, readonly ModuleSlug[]> = {
     "customers",
     "transactions",
     "products",
+    "scents",
     "cash-reconciliation",
   ],
   // Online cashier: only checks and confirms WhatsApp/website MoMo payments.
@@ -112,11 +117,14 @@ export const accessByRole: Record<Role, readonly ModuleSlug[]> = {
     "home",
     "dashboard",
     "products",
+    "scents",
     "stock",
     "suppliers",
     "warranty",
   ],
-  rider: ["home", "deliveries"],
+  rider: ["home", "orders", "deliveries"],
+  // Outside Accra desk: sees those WhatsApp orders only.
+  online_delivery: ["home", "orders"],
 };
 
 export const canAccess = (role: Role, slug: ModuleSlug) =>

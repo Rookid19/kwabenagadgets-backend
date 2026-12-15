@@ -20,6 +20,8 @@ export type DeliveryView = {
   amount: number;
   location: string;
   cashOnDelivery: boolean;
+  /** Staff who raised the phone invoice. */
+  placedBy: string | null;
   rider: string | null;
   packedBy: string | null;
   checked: boolean;
@@ -35,6 +37,7 @@ type Row = {
   charged: number;
   delivery_location: string | null;
   cash_on_delivery: number;
+  issued_by: string | null;
   rider: string | null;
   created_at: Date;
   packer: string | null;
@@ -73,6 +76,7 @@ async function viewsOf(rows: Row[]): Promise<DeliveryView[]> {
       amount: row.charged,
       location: row.delivery_location ?? "",
       cashOnDelivery: Boolean(row.cash_on_delivery),
+      placedBy: row.issued_by,
       rider: row.rider,
       packedBy: row.packer,
       checked: row.stage === "Verified",
@@ -83,7 +87,7 @@ async function viewsOf(rows: Row[]): Promise<DeliveryView[]> {
 }
 
 const select = `SELECT s.id, s.customer_name, s.status, s.payment, s.charged, s.delivery_location,
-       s.cash_on_delivery, s.rider, s.created_at, j.packer, j.stage, j.bags
+       s.cash_on_delivery, s.issued_by, s.rider, s.created_at, j.packer, j.stage, j.bags
   FROM sales s
   LEFT JOIN sale_pack_jobs j ON j.sale_id = s.id
  WHERE s.channel = 'WhatsApp'

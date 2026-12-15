@@ -14,6 +14,7 @@ import {
   suppliersRouter,
 } from "./modules/purchasing/routes.js";
 import { salesRouter } from "./modules/sales/routes.js";
+import { scentsRouter } from "./modules/scents/routes.js";
 import { settingsRouter, shopRouter } from "./modules/settings/routes.js";
 import { staffRouter } from "./modules/staff/routes.js";
 import { stockRouter } from "./modules/stock/routes.js";
@@ -33,6 +34,7 @@ export function createApp() {
   app.use("/settings", settingsRouter);
   app.use("/audit", auditRouter);
   app.use("/products", productsRouter);
+  app.use("/scents", scentsRouter);
   app.use("/combos", combosRouter);
   app.use("/stock", stockRouter);
   app.use("/suppliers", suppliersRouter);

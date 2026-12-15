@@ -46,7 +46,8 @@ describe("roles and access", () => {
   });
 
   it("riders only see deliveries, packers only packing and orders", () => {
-    expect(accessByRole.rider).toEqual(["home", "deliveries"]);
+    expect(accessByRole.rider).toEqual(["home", "orders", "deliveries"]);
+    expect(accessByRole.online_delivery).toEqual(["home", "orders"]);
     expect(accessByRole.packer).toEqual(["home", "packing", "orders"]);
   });
 

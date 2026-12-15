@@ -30,6 +30,7 @@ import {
   wholeNumber,
 } from "../../lib/validate.js";
 import { logAudit, type Actor } from "../audit/service.js";
+import { assertScentMix, scentMixLabel } from "../scents/service.js";
 import { initialsOf } from "../staff/service.js";
 import { moveStock } from "../stock/service.js";
 import { postWalletMovement } from "../accounts/service.js";
@@ -127,6 +128,8 @@ type PreparedLine = {
   free: boolean;
   /** Units to take from each product when this line is a combo. */
   take: { productId: string; units: number }[];
+  /** Chosen scent mix for assortable products. */
+  scents?: { scentId: string; name: string; quantity: number }[];
 };
 
 const lineCharged = (line: PreparedLine) =>
@@ -170,7 +173,9 @@ export type SaleView = {
   note: string;
   /** Where a phone invoice is being delivered. Empty for counter sales. */
   location: string;
-  /** Sent to the cashier unpaid. The rider collects the money on delivery. */
+  /** Delivery charge on the invoice. Zero when there is none. */
+  deliveryFee: number;
+  /** Packed unpaid for Within Accra. Customer pays on delivery or MoMo later. */
   cashOnDelivery: boolean;
   /** The rider who took this order for delivery, once one has. */
   rider: string | null;
@@ -185,6 +190,7 @@ export type SaleView = {
     price: number;
     unitCost: number;
     free: boolean;
+    scents: { scentId: string | null; name: string; quantity: number }[];
   }[];
   payments: { method: (typeof payMethods)[number]; amount: number }[];
   stock: { id: string; stock: number; sold: number }[];
@@ -248,6 +254,9 @@ function saleView(
     finalAmount: row.final_amount,
     note: row.note,
     location: row.delivery_location ?? "",
+    deliveryFee: lines
+      .filter((line) => line.name === "Delivery")
+      .reduce((sum, line) => sum + line.price * line.quantity, 0),
     cashOnDelivery: Boolean(row.cash_on_delivery),
     rider: row.rider ?? null,
     issuedBy: row.issued_by,
@@ -346,6 +355,7 @@ async function readSale(db: Db, id: string): Promise<SaleView> {
   ]);
   if (!row) throw notFound("No sale with that id.");
   const lineRows = await query<{
+    id: number;
     product_id: string | null;
     combo_id: string | null;
     name: string;
@@ -357,10 +367,34 @@ async function readSale(db: Db, id: string): Promise<SaleView> {
     free: number;
   }>(
     db,
-    `SELECT product_id, combo_id, name, quantity, units_each, list_price, price, unit_cost, free
+    `SELECT id, product_id, combo_id, name, quantity, units_each, list_price, price, unit_cost, free
        FROM sale_lines WHERE sale_id = ? ORDER BY line_no`,
     [id],
   );
+  const lineIds = lineRows.map((line) => line.id);
+  const scentRows = lineIds.length
+    ? await query<{
+        sale_line_id: number;
+        scent_id: string | null;
+        scent_name: string;
+        quantity: number;
+      }>(
+        db,
+        `SELECT sale_line_id, scent_id, scent_name, quantity
+           FROM sale_line_scents WHERE sale_line_id IN (?) ORDER BY id`,
+        [lineIds],
+      )
+    : [];
+  const scentsByLine = new Map<number, { scentId: string | null; name: string; quantity: number }[]>();
+  for (const row of scentRows) {
+    const list = scentsByLine.get(row.sale_line_id) ?? [];
+    list.push({
+      scentId: row.scent_id,
+      name: row.scent_name,
+      quantity: row.quantity,
+    });
+    scentsByLine.set(row.sale_line_id, list);
+  }
   const payments = await query<{
     method: SaleView["payments"][number]["method"];
     amount: number;
@@ -403,6 +437,7 @@ async function readSale(db: Db, id: string): Promise<SaleView> {
       price: line.price,
       unitCost: round2(line.unit_cost * line.units_each),
       free: Boolean(line.free),
+      scents: scentsByLine.get(line.id) ?? [],
     })),
     payments,
     stock,
@@ -438,15 +473,24 @@ export async function listSales(filter: z.output<typeof saleQuery>) {
         sale_id: string;
         name: string;
         quantity: number;
+        price: number;
         free: number;
       }>(
         pool,
-        "SELECT sale_id, name, quantity, free FROM sale_lines WHERE sale_id IN (?) ORDER BY sale_id, line_no",
+        "SELECT sale_id, name, quantity, price, free FROM sale_lines WHERE sale_id IN (?) ORDER BY sale_id, line_no",
         [ids],
       )
     : [];
   const labels = new Map<string, string>();
+  const fees = new Map<string, number>();
   for (const line of lineRows) {
+    if (line.name === "Delivery") {
+      fees.set(
+        line.sale_id,
+        Math.round(((fees.get(line.sale_id) ?? 0) + Number(line.price) * Number(line.quantity)) * 100) / 100,
+      );
+      continue;
+    }
     const text = `${line.name}${line.quantity > 1 ? ` × ${line.quantity}` : ""}${line.free ? " (free)" : ""}`;
     labels.set(
       line.sale_id,
@@ -511,6 +555,7 @@ export async function listSales(filter: z.output<typeof saleQuery>) {
       payment: row.payment,
       charged: row.charged,
       location: row.delivery_location ?? "",
+      deliveryFee: fees.get(row.id) ?? 0,
       cashOnDelivery: Boolean(row.cash_on_delivery),
       rider: row.rider ?? null,
       issuedBy: row.issued_by,
@@ -759,6 +804,21 @@ export async function createSale(
           line.free ? 1 : 0,
         ],
       );
+      if (line.scents?.length) {
+        const inserted = await queryOne<{ id: number }>(
+          conn,
+          "SELECT LAST_INSERT_ID() AS id",
+        );
+        const saleLineId = Number(inserted?.id ?? 0);
+        for (const scent of line.scents) {
+          await run(
+            conn,
+            `INSERT INTO sale_line_scents (sale_line_id, scent_id, scent_name, quantity)
+             VALUES (?, ?, ?, ?)`,
+            [saleLineId, scent.scentId, scent.name, scent.quantity],
+          );
+        }
+      }
     }
     for (const part of input.payments)
       await run(
@@ -837,10 +897,24 @@ const phoneInvoiceLine = z
     unitsEach: wholeNumber("Pack size").min(1).max(100).default(1),
     price: amount("Price"),
     free: z.boolean().default(false),
+    /** Pack mix: which scents make up this quantity. Required when the product has linked scents. */
+    scents: z
+      .array(
+        z.object({
+          scentId: text("Scent", 20),
+          quantity: wholeNumber("Scent quantity").min(1).max(10000),
+        }),
+      )
+      .max(50)
+      .optional(),
   })
   .refine(
     (line) => Boolean(line.productId) !== Boolean(line.comboId),
     "Each line must be either a product or a combo.",
+  )
+  .refine(
+    (line) => !(line.comboId && line.scents && line.scents.length),
+    "Combos do not take a scent mix.",
   );
 
 /** Digits only; Ghana mobiles are matched on the last 9 digits. */
@@ -872,7 +946,7 @@ export const phoneInvoiceInput = z.object({
   finalAmount: amount("Final amount").nullable().optional(),
   note: optionalText(300).default(""),
   location: optionalText(200).default(""),
-  /** Within Accra: send to the cashier unpaid. The rider collects on delivery. */
+  /** Within Accra: pack unpaid. The customer pays on delivery or MoMo later. */
   cashOnDelivery: z.boolean().default(false),
 });
 
@@ -920,16 +994,46 @@ export async function createPhoneInvoice(
       };
     }
 
-    const asRetail: SaleInput = {
-      channel: "Retail",
+    // WhatsApp invoices use the wholesale shelf as the list / default price book.
+    const asWholesaleShelf: SaleInput = {
+      channel: "Wholesale",
       customerId: customer.id,
-      lines: input.lines,
+      lines: input.lines.map((line) => ({
+        productId: line.productId,
+        comboId: line.comboId,
+        quantity: line.quantity,
+        unitsEach: line.unitsEach,
+        price: line.price,
+        free: line.free,
+      })),
       finalAmount: input.finalAmount ?? null,
       payments: [],
       note: input.note,
       approved: false,
     };
-    const prepared = await prepareLines(conn, asRetail);
+    const prepared = await prepareLines(conn, asWholesaleShelf);
+    for (let i = 0; i < prepared.length; i++) {
+      const source = input.lines[i]!;
+      const line = prepared[i]!;
+      if (!line.productId) continue;
+      const mix = await assertScentMix(
+        conn,
+        line.productId,
+        line.quantity,
+        (source.scents ?? []).map((item) => ({
+          scentId: item.scentId,
+          quantity: item.quantity,
+        })),
+      );
+      if (mix.length) {
+        const label = scentMixLabel(mix);
+        prepared[i] = {
+          ...line,
+          name: `${line.name} (${label})`,
+          scents: mix,
+        };
+      }
+    }
     const itemsTotal = round2(
       prepared.reduce((sum, line) => sum + lineCharged(line), 0),
     );
@@ -948,15 +1052,20 @@ export async function createPhoneInvoice(
     if (givenAway > 0.001 && !input.note.trim())
       throw badRequest("Record why this discount or free item was given.");
 
+    if (input.cashOnDelivery && !/^Within Accra\b/.test(input.location.trim()))
+      throw badRequest("Pay on delivery is only for Within Accra deliveries.");
     const id = await nextCode(conn, "CD-", 4);
+    // Delivery before payment goes straight to packing — no cashier gate first.
+    const status = input.cashOnDelivery ? "Ready for packing" : "Pending";
     await run(
       conn,
       `INSERT INTO sales (id, customer_id, customer_name, channel, status, payment, charged, final_amount, note, delivery_location, cash_on_delivery, issued_by)
-       VALUES (?, ?, ?, 'WhatsApp', 'Pending', 'Pending', ?, ?, ?, ?, ?, ?)`,
+       VALUES (?, ?, ?, 'WhatsApp', ?, 'Pending', ?, ?, ?, ?, ?, ?)`,
       [
         id,
         customer.id,
         customer.name,
+        status,
         charged,
         finalAmount !== null && Math.abs(finalAmount - beforeFinal) > 0.001
           ? finalAmount
@@ -991,6 +1100,21 @@ export async function createPhoneInvoice(
           line.free ? 1 : 0,
         ],
       );
+      if (line.scents?.length) {
+        const inserted = await queryOne<{ id: number }>(
+          conn,
+          "SELECT LAST_INSERT_ID() AS id",
+        );
+        const saleLineId = Number(inserted?.id ?? 0);
+        for (const scent of line.scents) {
+          await run(
+            conn,
+            `INSERT INTO sale_line_scents (sale_line_id, scent_id, scent_name, quantity)
+             VALUES (?, ?, ?, ?)`,
+            [saleLineId, scent.scentId, scent.name, scent.quantity],
+          );
+        }
+      }
     }
     if (deliveryFee > 0)
       await run(
@@ -1003,7 +1127,7 @@ export async function createPhoneInvoice(
       area: "Sales",
       action: "Phone invoice created",
       detail: input.cashOnDelivery
-        ? `${id} · ${money(charged)} · WhatsApp · cash on delivery · sent to cashier`
+        ? `${id} · ${money(charged)} · WhatsApp · pay on delivery · sent to packing`
         : `${id} · ${money(charged)} · WhatsApp · awaiting payment`,
     });
     if (givenAway > 0.001)
@@ -1167,11 +1291,20 @@ export async function confirmMomoPayment(
         "Only WhatsApp invoices use MoMo screenshot confirmation.",
       );
     if (row.payment === "Paid") throw conflict("This invoice is already paid.");
-    const ready =
+    const waiting =
       row.status === "Pending" ||
       row.status === "Awaiting payment" ||
       row.status === "Accepted";
-    if (!ready)
+    // COD / mid-delivery: customer paid MoMo to the shop while packing or with the rider.
+    const inFlight = [
+      "Ready for packing",
+      "Packing",
+      "Packed",
+      "Ready for rider",
+      "Out for delivery",
+      "Delivery failed",
+    ].includes(row.status);
+    if (!waiting && !inFlight)
       throw badRequest("This invoice is not waiting for a MoMo check.");
     const proof = await queryOne<ProofRow & { id: number }>(
       conn,
@@ -1189,11 +1322,15 @@ export async function confirmMomoPayment(
         WHERE sale_id = ?`,
       [actor.name, id],
     );
-    await run(
-      conn,
-      "UPDATE sales SET status = 'Ready for packing', payment = 'Paid' WHERE id = ?",
-      [id],
-    );
+    // Waiting invoices go to packing. In-flight ones keep their stage so the rider still sees them.
+    if (waiting)
+      await run(
+        conn,
+        "UPDATE sales SET status = 'Ready for packing', payment = 'Paid' WHERE id = ?",
+        [id],
+      );
+    else
+      await run(conn, "UPDATE sales SET payment = 'Paid' WHERE id = ?", [id]);
     await run(
       conn,
       "INSERT INTO sale_payments (sale_id, method, amount) VALUES (?, 'MoMo', ?)",
@@ -1222,7 +1359,9 @@ export async function confirmMomoPayment(
     await logAudit(conn, actor, {
       area: "Finance",
       action: "MoMo marked paid",
-      detail: `${id} · ${money(row.charged)} · ${proof.file_name} · sent to packing`,
+      detail: waiting
+        ? `${id} · ${money(row.charged)} · ${proof.file_name} · sent to packing`
+        : `${id} · ${money(row.charged)} · ${proof.file_name} · paid while ${row.status}`,
       level: "Sensitive",
     });
     return readSale(conn, id);
@@ -1230,15 +1369,15 @@ export async function confirmMomoPayment(
 }
 
 /**
- * Sales sends an invoice for a Within Accra address to the online cashier as cash on delivery,
- * before any payment. It then shows in the cashier's cash-on-delivery list.
+ * Sales marks a Within Accra invoice as pay on delivery and sends it straight to packing.
+ * No cashier approval first — the customer pays at the door, or MoMo later for the cashier to verify.
  */
 export async function sendToCashierCod(
   actor: Actor & { role: Role },
   id: string,
 ) {
   if (!canAccess(actor.role, "phone-orders"))
-    throw forbidden("Your role cannot send phone invoices to the cashier.");
+    throw forbidden("Your role cannot mark phone invoices as pay on delivery.");
   return withTransaction(async (conn) => {
     const row = await queryOne<SaleRow>(
       conn,
@@ -1248,14 +1387,15 @@ export async function sendToCashierCod(
     if (!row) throw notFound("No invoice with that id.");
     if (row.channel !== "WhatsApp")
       throw badRequest(
-        "Only WhatsApp invoices can be sent to the cashier this way.",
+        "Only WhatsApp invoices can be marked pay on delivery this way.",
       );
     if (row.payment === "Paid") throw conflict("This invoice is already paid.");
     if (row.status === "Cancelled" || row.status === "Returned")
       throw badRequest("This invoice is closed.");
     if (!/^Within Accra\b/.test(row.delivery_location ?? ""))
       throw badRequest("Pay on delivery is only for Within Accra deliveries.");
-    if (row.cash_on_delivery) return readSale(conn, id);
+    if (row.cash_on_delivery && row.status === "Ready for packing")
+      return readSale(conn, id);
     const proof = await queryOne<{ verdict: string }>(
       conn,
       "SELECT verdict FROM sale_payment_proofs WHERE sale_id = ?",
@@ -1267,12 +1407,12 @@ export async function sendToCashierCod(
       );
     await run(
       conn,
-      "UPDATE sales SET cash_on_delivery = 1, status = 'Pending' WHERE id = ?",
+      "UPDATE sales SET cash_on_delivery = 1, status = 'Ready for packing' WHERE id = ?",
       [id],
     );
     await logAudit(conn, actor, {
       area: "Sales",
-      action: "Sent to cashier, cash on delivery",
+      action: "Pay on delivery · sent to packing",
       detail: `${id} · ${money(row.charged)} unpaid · Within Accra · pay on delivery`,
     });
     return readSale(conn, id);

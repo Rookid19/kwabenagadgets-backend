@@ -102,6 +102,14 @@ const staff = [
     password: "online-cashier",
     role: "online_cashier",
   },
+  {
+    code: "STF-012",
+    name: "Afia Mensah",
+    username: "afia",
+    pin: "1111",
+    password: "outside-route",
+    role: "online_delivery",
+  },
 ] as const;
 
 const products = [
