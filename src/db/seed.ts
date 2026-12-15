@@ -430,7 +430,7 @@ export async function seedDemo() {
 
     for (const [name, value] of Object.entries({
       "shop.name": "KwabenaGadgets",
-      "shop.phone": "024 555 0100",
+      "shop.phone": "0545514755",
       "shop.address": "Kasoa",
       "shop.footer": "Thank you for shopping with us!",
     }))
