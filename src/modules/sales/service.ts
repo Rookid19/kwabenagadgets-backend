@@ -849,6 +849,7 @@ export async function createSale(
           by: actor.name,
         });
 
+    // Profit-first mode: record the sale and sold count, but do not take shelf stock yet.
     const taken = new Map<string, number>();
     for (const line of prepared)
       for (const part of line.take)
@@ -858,11 +859,6 @@ export async function createSale(
         );
     for (const productId of [...taken.keys()].sort()) {
       const units = taken.get(productId)!;
-      await moveStock(conn, productId, -units, {
-        kind: "Sale",
-        reference: id,
-        by: actor.name,
-      });
       await run(conn, "UPDATE products SET sold = sold + ? WHERE id = ?", [
         units,
         productId,
@@ -2068,26 +2064,8 @@ async function prepareLines(
       take: [{ productId: product.id, units: line.quantity * line.unitsEach }],
     });
   }
-  // Phone invoices do not take stock yet, but they must not be raised for empty shelves.
-  const needed = new Map<string, number>();
-  for (const line of prepared) {
-    if (!line.productId) continue;
-    for (const part of line.take)
-      needed.set(
-        part.productId,
-        (needed.get(part.productId) ?? 0) + part.units,
-      );
-  }
-  for (const productId of [...needed.keys()].sort()) {
-    const product = byId.get(productId)!;
-    const units = needed.get(productId)!;
-    if (product.stock < units)
-      throw badRequest(
-        product.stock <= 0
-          ? `${product.name} is out of stock.`
-          : `${product.name} only has ${product.stock} in stock.`,
-      );
-  }
+  // Stock levels are not enforced yet — sales record money for profit tracking.
+  // Shelf counts will be enforced again when stock control is turned on.
   return prepared;
 }
 
