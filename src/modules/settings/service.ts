@@ -7,7 +7,7 @@ import { logAudit, type Actor } from "../audit/service.js";
 export const defaultShop = {
   name: "KwabenaGadgets",
   phone: "",
-  address: "",
+  address: "Kasoa",
   footer: "Thank you for shopping with us!",
 };
 

@@ -431,7 +431,7 @@ export async function seedDemo() {
     for (const [name, value] of Object.entries({
       "shop.name": "KwabenaGadgets",
       "shop.phone": "024 555 0100",
-      "shop.address": "Oxford Street, Osu, Accra",
+      "shop.address": "Kasoa",
       "shop.footer": "Thank you for shopping with us!",
     }))
       await run(conn, "INSERT INTO settings (name, value) VALUES (?, ?)", [
