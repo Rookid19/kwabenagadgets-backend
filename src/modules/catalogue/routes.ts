@@ -9,6 +9,7 @@ import {
   staffOf,
 } from "../../middleware/auth.js";
 import {
+  bulkPricingInput,
   createProduct,
   createProductInput,
   getProduct,
@@ -16,6 +17,7 @@ import {
   listProducts,
   pricingInput,
   productQuery,
+  setBulkProductPricing,
   setProductPricing,
   updateProduct,
   updateProductInput,
@@ -35,6 +37,20 @@ productsRouter.get("/", async (req, res) => {
 productsRouter.get("/categories", async (_req, res) => {
   res.json({ categories: await listCategories() });
 });
+
+productsRouter.put(
+  "/pricing/bulk",
+  requireCapability(canSetPrices, "Only the owner or a manager can set prices."),
+  async (req, res) => {
+    const staff = staffOf(req);
+    res.json(
+      await setBulkProductPricing(
+        { ...actorOf(req), role: staff.role },
+        parse(bulkPricingInput, req.body),
+      ),
+    );
+  },
+);
 
 productsRouter.get("/:id", async (req, res) => {
   res.json(await getProduct(String(req.params.id), staffOf(req).role));

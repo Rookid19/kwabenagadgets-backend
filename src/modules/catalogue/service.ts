@@ -215,6 +215,55 @@ export async function setProductPricing(
   });
 }
 
+export const bulkPricingInput = z.object({
+  items: z
+    .array(
+      z.object({
+        id: text("Product id", 20),
+        cost: amount("Cost"),
+        price: amount("Retail price"),
+        wholesalePrice: amount("Wholesale price"),
+      }),
+    )
+    .min(1, "Add at least one product.")
+    .max(500, "Too many products in one save."),
+});
+
+/** Spreadsheet pricing: save many products in one round-trip. */
+export async function setBulkProductPricing(
+  actor: Actor & { role: Role },
+  input: z.output<typeof bulkPricingInput>,
+) {
+  if (!canSetPrices(actor.role))
+    throw forbidden("Only the owner or a manager can set prices and costs.");
+
+  return withTransaction(async (conn) => {
+    const updated: Awaited<ReturnType<typeof getProduct>>[] = [];
+    for (const item of input.items) {
+      const before = await queryOne<ProductRow>(conn, "SELECT * FROM products WHERE id = ? FOR UPDATE", [
+        item.id,
+      ]);
+      if (!before) throw notFound(`No product with id ${item.id}.`);
+      const cost = round2(item.cost);
+      const price = round2(item.price);
+      const wholesalePrice = round2(item.wholesalePrice);
+      await run(
+        conn,
+        "UPDATE products SET cost = ?, price = ?, wholesale_price = ? WHERE id = ?",
+        [cost, price, wholesalePrice, item.id],
+      );
+      updated.push(await getProduct(item.id, actor.role, conn));
+    }
+    await logAudit(conn, actor, {
+      area: "Products",
+      action: "Bulk prices set",
+      detail: `${updated.length} product${updated.length === 1 ? "" : "s"} priced from the sheet`,
+      level: "Sensitive",
+    });
+    return { items: updated };
+  });
+}
+
 /* ---------- Update catalogue details (not prices) ---------- */
 
 export const updateProductInput = z
