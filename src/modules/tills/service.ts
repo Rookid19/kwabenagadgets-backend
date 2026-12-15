@@ -190,9 +190,13 @@ async function lockOpenTill(conn: Db): Promise<TillRow | null> {
   );
 }
 
+/** Open till if one exists; does not throw when the drawer is closed. */
+export async function findOpenTill(conn: Db) {
+  return lockOpenTill(conn);
+}
+
 /**
- * Called from a counter sale or a refund, inside its transaction. Cash can only change hands
- * while a till is open, so this refuses the sale when none is open.
+ * Called from a refund (or anywhere cash must hit the drawer). Refuses when no till is open.
  */
 export async function requireOpenTill(conn: Db, message: string) {
   const till = await lockOpenTill(conn);

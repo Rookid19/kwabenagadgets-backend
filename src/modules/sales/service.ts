@@ -35,7 +35,7 @@ import { initialsOf } from "../staff/service.js";
 import { moveStock } from "../stock/service.js";
 import { postWalletMovement } from "../accounts/service.js";
 import { lockComboForSale } from "../combos/service.js";
-import { recordTillMovement, requireOpenTill } from "../tills/service.js";
+import { findOpenTill, recordTillMovement, requireOpenTill } from "../tills/service.js";
 
 const canPackRole = (role: Role) =>
   role === "super_admin" ||
@@ -748,10 +748,8 @@ export async function createSale(
         .filter((part) => part.method === "Cash")
         .reduce((sum, part) => sum + part.amount, 0),
     );
-    const till =
-      cash > 0
-        ? await requireOpenTill(conn, "Open a till before taking cash.")
-        : null;
+    // Till is optional for now — cash sales still complete; drawer posting happens only if one is open.
+    const till = cash > 0 ? await findOpenTill(conn) : null;
     if (credit > 0) {
       if (!customer || customer.type !== "Wholesale")
         throw badRequest("Credit is only for wholesale buyers.");
