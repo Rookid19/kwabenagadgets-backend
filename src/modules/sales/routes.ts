@@ -29,6 +29,7 @@ import {
   saleInput,
   saleQuery,
   startPackJob,
+  updatePhoneInvoice,
 } from "./service.js";
 
 export const salesRouter = Router();
@@ -63,6 +64,18 @@ salesRouter.post("/invoices", async (req, res) => {
 
 salesRouter.get("/:id", async (req, res) => {
   res.json(await getSale(String(req.params.id)));
+});
+
+/** Sales edits a WhatsApp invoice before it is paid or packing starts. */
+salesRouter.patch("/:id", async (req, res) => {
+  const staff = staffOf(req);
+  res.json(
+    await updatePhoneInvoice(
+      { ...actorOf(req), role: staff.role },
+      String(req.params.id),
+      parse(phoneInvoiceInput, req.body),
+    ),
+  );
 });
 
 /** Sales attaches the MoMo screenshot the customer sent. */

@@ -177,6 +177,8 @@ export type SaleView = {
   deliveryFee: number;
   /** Packed unpaid for Within Accra. Customer pays on delivery or MoMo later. */
   cashOnDelivery: boolean;
+  /** Customer phone for WhatsApp invoices (used when editing a placed order). */
+  phone: string;
   /** The rider who took this order for delivery, once one has. */
   rider: string | null;
   issuedBy: string;
@@ -240,6 +242,7 @@ function saleView(
   buyer: SaleView["buyer"],
   proof: SaleView["proof"] = null,
   packJob: SaleView["packJob"] = null,
+  phone = "",
 ): SaleView {
   return {
     id: row.id,
@@ -258,6 +261,7 @@ function saleView(
       .filter((line) => line.name === "Delivery")
       .reduce((sum, line) => sum + line.price * line.quantity, 0),
     cashOnDelivery: Boolean(row.cash_on_delivery),
+    phone,
     rider: row.rider ?? null,
     issuedBy: row.issued_by,
     createdAt: row.created_at.toISOString(),
@@ -417,12 +421,13 @@ async function readSale(db: Db, id: string): Promise<SaleView> {
     ? await queryOne<{
         id: string;
         name: string;
+        phone: string;
         balance: number;
         orders_count: number;
         total_spent: number;
       }>(
         db,
-        "SELECT id, name, balance, orders_count, total_spent FROM customers WHERE id = ?",
+        "SELECT id, name, phone, balance, orders_count, total_spent FROM customers WHERE id = ?",
         [row.customer_id],
       )
     : null;
@@ -452,6 +457,7 @@ async function readSale(db: Db, id: string): Promise<SaleView> {
       : null,
     await proofOf(db, id),
     await packJobOf(db, id),
+    buyer?.phone?.trim() || "",
   );
 }
 
@@ -1129,6 +1135,229 @@ export async function createPhoneInvoice(
       detail: input.cashOnDelivery
         ? `${id} · ${money(charged)} · WhatsApp · pay on delivery · sent to packing`
         : `${id} · ${money(charged)} · WhatsApp · awaiting payment`,
+    });
+    if (givenAway > 0.001)
+      await logAudit(conn, actor, {
+        area: "Sales",
+        action: "Discount or free item given",
+        detail: `${id} · ${money(givenAway)} off list price`,
+        level: "Sensitive",
+      });
+    return readSale(conn, id);
+  });
+}
+
+const editablePhoneStatuses = new Set([
+  "Pending",
+  "Awaiting payment",
+  "Accepted",
+  "Ready for packing",
+]);
+
+/** Sales can change a WhatsApp invoice until it is paid or packing has started. */
+export async function updatePhoneInvoice(
+  actor: Actor & { role: Role },
+  id: string,
+  input: z.output<typeof phoneInvoiceInput>,
+) {
+  if (!canAccess(actor.role, "phone-orders"))
+    throw forbidden("Your role cannot change WhatsApp or phone invoices.");
+
+  return withTransaction(async (conn) => {
+    const existing = await queryOne<SaleRow>(
+      conn,
+      "SELECT * FROM sales WHERE id = ? FOR UPDATE",
+      [id],
+    );
+    if (!existing) throw notFound("No sale with that id.");
+    if (existing.channel !== "WhatsApp")
+      throw badRequest("Only WhatsApp / phone invoices can be edited this way.");
+    if (existing.payment === "Paid")
+      throw badRequest("This invoice is already paid. Raise a new one for changes.");
+    if (!editablePhoneStatuses.has(existing.status))
+      throw badRequest(
+        `This order is ${existing.status.toLowerCase()} and can no longer be edited.`,
+      );
+    const packing = await packJobOf(conn, id);
+    if (packing)
+      throw badRequest("Packing has started. This order can no longer be edited.");
+
+    const phone = input.phone.trim();
+    const key = phoneKey(phone);
+    let customer = await queryOne<CustomerLock & { phone: string }>(
+      conn,
+      `SELECT id, name, type, credit_limit, balance, active, phone
+         FROM customers
+        WHERE active = 1
+          AND RIGHT(REPLACE(REPLACE(REPLACE(phone, ' ', ''), '-', ''), '+', ''), 9) = ?
+        ORDER BY id
+        LIMIT 1
+        FOR UPDATE`,
+      [key],
+    );
+    if (!customer) {
+      const customerId = await nextCode(conn, "CUS-", 4);
+      await run(
+        conn,
+        "INSERT INTO customers (id, name, initials, email, phone, type, credit_limit) VALUES (?, ?, ?, '', ?, 'Retail', 0)",
+        [customerId, phone, initialsOf(phone), phone],
+      );
+      await logAudit(conn, actor, {
+        area: "Customers",
+        action: "Customer added",
+        detail: `${phone} · Retail · from WhatsApp invoice edit`,
+      });
+      customer = {
+        id: customerId,
+        name: phone,
+        type: "Retail",
+        credit_limit: 0,
+        balance: 0,
+        active: 1,
+        phone,
+      };
+    }
+
+    const asWholesaleShelf: SaleInput = {
+      channel: "Wholesale",
+      customerId: customer.id,
+      lines: input.lines.map((line) => ({
+        productId: line.productId,
+        comboId: line.comboId,
+        quantity: line.quantity,
+        unitsEach: line.unitsEach,
+        price: line.price,
+        free: line.free,
+      })),
+      finalAmount: input.finalAmount ?? null,
+      payments: [],
+      note: input.note,
+      approved: false,
+    };
+    const prepared = await prepareLines(conn, asWholesaleShelf);
+    for (let i = 0; i < prepared.length; i++) {
+      const source = input.lines[i]!;
+      const line = prepared[i]!;
+      if (!line.productId) continue;
+      const mix = await assertScentMix(
+        conn,
+        line.productId,
+        line.quantity,
+        (source.scents ?? []).map((item) => ({
+          scentId: item.scentId,
+          quantity: item.quantity,
+        })),
+      );
+      if (mix.length) {
+        const label = scentMixLabel(mix);
+        prepared[i] = {
+          ...line,
+          name: `${line.name} (${label})`,
+          scents: mix,
+        };
+      }
+    }
+    const itemsTotal = round2(
+      prepared.reduce((sum, line) => sum + lineCharged(line), 0),
+    );
+    const deliveryFee = round2(input.deliveryFee);
+    const beforeFinal = round2(itemsTotal + deliveryFee);
+    const finalAmount = input.finalAmount ?? null;
+    if (finalAmount !== null && finalAmount > beforeFinal + 0.001)
+      throw badRequest(
+        "The final amount cannot be more than the invoice total.",
+      );
+    const charged = round2(finalAmount ?? beforeFinal);
+    const expected = round2(
+      prepared.reduce((sum, line) => sum + lineExpected(line), 0) + deliveryFee,
+    );
+    const givenAway = round2(expected - charged);
+    if (givenAway > 0.001 && !input.note.trim())
+      throw badRequest("Record why this discount or free item was given.");
+
+    if (input.cashOnDelivery && !/^Within Accra\b/.test(input.location.trim()))
+      throw badRequest("Pay on delivery is only for Within Accra deliveries.");
+
+    // Keep MoMo-awaiting status when a proof is already in; otherwise mirror create rules.
+    let status = existing.status;
+    if (input.cashOnDelivery) status = "Ready for packing";
+    else if (existing.status === "Ready for packing") status = "Pending";
+    else if (existing.status === "Awaiting payment") status = "Awaiting payment";
+    else if (existing.status === "Accepted") status = "Accepted";
+    else status = "Pending";
+
+    await run(
+      conn,
+      `UPDATE sales
+          SET customer_id = ?, customer_name = ?, status = ?, charged = ?, final_amount = ?,
+              note = ?, delivery_location = ?, cash_on_delivery = ?
+        WHERE id = ?`,
+      [
+        customer.id,
+        customer.name,
+        status,
+        charged,
+        finalAmount !== null && Math.abs(finalAmount - beforeFinal) > 0.001
+          ? finalAmount
+          : null,
+        input.note.trim(),
+        input.location.trim(),
+        input.cashOnDelivery ? 1 : 0,
+        id,
+      ],
+    );
+    await run(conn, "DELETE FROM sale_lines WHERE sale_id = ?", [id]);
+    let lineNo = 1;
+    for (const line of prepared) {
+      const label =
+        line.unitsEach === 1
+          ? line.name
+          : `${line.name} · ${packLabel(line.unitsEach)}`;
+      await run(
+        conn,
+        `INSERT INTO sale_lines (sale_id, line_no, product_id, combo_id, name, quantity, units_each, list_price, price, unit_cost, free)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        [
+          id,
+          lineNo++,
+          line.productId,
+          line.comboId,
+          label,
+          line.quantity,
+          line.unitsEach,
+          line.listPrice,
+          line.free ? 0 : line.price,
+          line.unitCost,
+          line.free ? 1 : 0,
+        ],
+      );
+      if (line.scents?.length) {
+        const inserted = await queryOne<{ id: number }>(
+          conn,
+          "SELECT LAST_INSERT_ID() AS id",
+        );
+        const saleLineId = Number(inserted?.id ?? 0);
+        for (const scent of line.scents) {
+          await run(
+            conn,
+            `INSERT INTO sale_line_scents (sale_line_id, scent_id, scent_name, quantity)
+             VALUES (?, ?, ?, ?)`,
+            [saleLineId, scent.scentId, scent.name, scent.quantity],
+          );
+        }
+      }
+    }
+    if (deliveryFee > 0)
+      await run(
+        conn,
+        `INSERT INTO sale_lines (sale_id, line_no, product_id, combo_id, name, quantity, units_each, list_price, price, unit_cost, free)
+         VALUES (?, ?, NULL, NULL, 'Delivery', 1, 1, ?, ?, 0, 0)`,
+        [id, lineNo++, deliveryFee, deliveryFee],
+      );
+    await logAudit(conn, actor, {
+      area: "Sales",
+      action: "Phone invoice updated",
+      detail: `${id} · ${money(charged)} · WhatsApp · edited by sales`,
     });
     if (givenAway > 0.001)
       await logAudit(conn, actor, {
